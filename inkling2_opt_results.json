@@ -1,0 +1,50 @@
+{
+  "scalar_swa_fp16": {
+    "pf_tps": 158.0,
+    "dec_2k_tps": 34.57
+  },
+  "TC_FP16": {
+    "pf_tps": 158.8,
+    "dec_2k_tps": 41.06,
+    "cos": 0.985947,
+    "kld": 0.0,
+    "tok32": 32,
+    "needle_pass": true,
+    "true_200k_tps": null,
+    "kv_200k_gib": 6.104,
+    "max_ctx_16g": 145691
+  },
+  "TC_Q4": {
+    "pf_tps": 159.5,
+    "dec_2k_tps": 41.11,
+    "cos": 0.971985,
+    "kld": 0.0,
+    "tok32": 9,
+    "needle_pass": true,
+    "true_200k_tps": 30.51,
+    "kv_200k_gib": 1.719,
+    "max_ctx_16g": 518014
+  },
+  "TC_HybridPass": {
+    "pf_tps": 159.6,
+    "dec_2k_tps": 41.14,
+    "cos": 0.992679,
+    "kld": 0.0,
+    "tok32": 32,
+    "needle_pass": true,
+    "true_200k_tps": 32.02,
+    "kv_200k_gib": 1.29,
+    "max_ctx_16g": 690685
+  },
+  "TC_K3V2": {
+    "pf_tps": 159.6,
+    "dec_2k_tps": 41.15,
+    "cos": 0.884696,
+    "kld": 0.0,
+    "tok32": 32,
+    "needle_pass": true,
+    "true_200k_tps": 32.23,
+    "kv_200k_gib": 1.147,
+    "max_ctx_16g": 777021
+  }
+}

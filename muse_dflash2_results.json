@@ -1,0 +1,45 @@
+{
+  "baseline_tps": 21.07,
+  "draft_vram_gib": 1.084,
+  "workloads": {
+    "Code": {
+      "tps": 41.54,
+      "avg_accept": 3.38,
+      "draft_ms": 20.23,
+      "verify_ms": 58.27,
+      "kv_upd_ms": 2.95
+    },
+    "Math": {
+      "tps": 50.12,
+      "avg_accept": 4.18,
+      "draft_ms": 20.16,
+      "verify_ms": 58.22,
+      "kv_upd_ms": 2.95
+    },
+    "Prose": {
+      "tps": 26.68,
+      "avg_accept": 2.21,
+      "draft_ms": 20.24,
+      "verify_ms": 58.34,
+      "kv_upd_ms": 3.06
+    }
+  },
+  "verify16_200k": {
+    "Q4": {
+      "verify16_ms": 136.92,
+      "prefill16_200k_tps": 117.2,
+      "round_ms": 160.03,
+      "math_tps_200k": 26.12,
+      "code_tps_200k": 21.12,
+      "total_vram_gib": 11.75
+    },
+    "K3V2": {
+      "verify16_ms": 135.84,
+      "prefill16_200k_tps": 118.2,
+      "round_ms": 158.95,
+      "math_tps_200k": 26.3,
+      "code_tps_200k": 21.26,
+      "total_vram_gib": 11.52
+    }
+  }
+}

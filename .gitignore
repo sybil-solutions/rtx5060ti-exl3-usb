@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+tinygrad/
+data/
+.DS_Store
