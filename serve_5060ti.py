@@ -5,6 +5,8 @@ Supports:
   - muse-glimmer  : meta-models/Muse-Glimmer-1.5-30B (EXL3 3.0bpw) + DFlash-2 (EXL3 2.8bpw), up to 1M ctx
                     V3 Max path: SplitK-256 + GEMV-FP32 (N<=1024), zero-spill paged_attn_tc_h32_warp8_ind,
                     df2_linear_tc_f16, df2_attn_noncausal_tc_split_ind_f16, df2_fill_mask_rows_f32, 1x DMA pack.
+                    Full Muse-Glimmer chat template, reasoning_effort, <atem:function_calls> tool parsing,
+                    round-by-round SSE streaming, and Prometheus /metrics for Local AI app integration.
   - inkling-2-mini: thinkingmachines/Inkling-2-Mini (EXL3 3.60bpw) + bundled 3-layer MTP/DFlare + MarkovHead, 200K+ ctx
                     V3 Max path: SplitK-256, zero-spill Grouped MoE (exl3_moe_grouped_splitk_kernel),
                     parallel MessageGate & NaN-guarded Router, TC-SWA, zero-spill rel_b8_ind,
@@ -15,6 +17,7 @@ All 9 Blackwell sm_120 cubins ship precompiled (0 bytes register spill) in ./cub
 
 import argparse
 import builtins
+import datetime as dt
 import json
 import math
 import os
@@ -33,6 +36,8 @@ os.environ.setdefault("DEV", "USB+NV")
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
+START_TIME = time.time()
+
 
 def _patch_cubin_paths(cubin_dir: Path):
   """Resolve /Users/sero/b5060/*.cubin references inside runner modules to ./cubins/."""
@@ -50,6 +55,307 @@ def _patch_cubin_paths(cubin_dir: Path):
   builtins.open = _open
 
 
+# ---------------------------------------------------------------------------
+# Muse-Glimmer-1.5-30B official chat template & channel/tool parser
+# ---------------------------------------------------------------------------
+REASONING_EFFORT_MAP = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+
+
+def _muse_esc(val) -> str:
+  return str(val).replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+
+
+def _muse_esc_header(val) -> str:
+  return _muse_esc(val).replace("\r", " ").replace("\n", " ")
+
+
+def _muse_esc_attr(val) -> str:
+  return (
+    _muse_esc_header(val)
+    .replace("&", "&amp;")
+    .replace('"', "&quot;")
+    .replace("'", "&#39;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+  )
+
+
+def _muse_render_content(content) -> str:
+  if content is None:
+    return ""
+  if isinstance(content, str):
+    return _muse_esc(content)
+  out = []
+  for part in content:
+    if not isinstance(part, dict):
+      continue
+    pt = part.get("type", "")
+    if pt in ("text", "input_text", "output_text"):
+      out.append(_muse_esc(part.get("text", "")))
+  return "".join(out)
+
+
+def _muse_render_tool_defs(tools) -> str:
+  lines = [
+    "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+    'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n'
+    '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n'
+    '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n...\n'
+    "</atem:invoke>\n</atem:function_calls>\n\n"
+    "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+    "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+    "Here are the functions available in JSONSchema format:\n"
+    "// Tool metadata\n"
+    '{"name": "", "description": ""}\n'
+    "// Function schemas"
+  ]
+  for tool in tools:
+    fn = tool.get("function", tool) if isinstance(tool, dict) else {}
+    name = fn.get("name", "")
+    desc = fn.get("description") or ""
+    p = fn.get("parameters") or {}
+    if isinstance(p, dict) and not p:
+      p_str = '{"type": "object", "properties": {}, "additionalProperties": false}'
+    elif isinstance(p, dict) and "additionalProperties" not in p:
+      p_str = json.dumps({**p, "additionalProperties": False})
+    else:
+      p_str = json.dumps(p)
+    lines.append(
+      f'\n{{"name": {_muse_esc(json.dumps(name))}, "description": {_muse_esc(json.dumps(desc))}, "parameters": {_muse_esc(p_str)}}}'
+    )
+  lines.append(
+    "\n\nTool Use Constraints:\n"
+    "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."
+  )
+  return "".join(lines)
+
+
+def _muse_render_recipients(tools) -> str:
+  recips = ['"self"', '"commentary"']
+  out = [
+    "Use the appropriate recipient for each message:\n",
+    '- "self": private reasoning and tool planning.',
+    '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.',
+  ]
+  if tools:
+    first = None
+    for t in tools:
+      fn = t.get("function", t) if isinstance(t, dict) else {}
+      if fn.get("name"):
+        first = fn["name"]
+        break
+    if first:
+      recips.append(f'"[func_name] (e.g., {_muse_esc_header(first)})"')
+    out.append('- "tool" or "[tool name]": the name of the tool to call.')
+  recips.append('"user"')
+  out.append('- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.')
+  out.append(f"\n# Valid recipients: {', '.join(recips)}.")
+  return "\n".join(out)
+
+
+def _muse_render_atem(tc: dict) -> str:
+  fn = tc.get("function", {})
+  name = fn.get("name", "")
+  args = fn.get("arguments", {})
+  if isinstance(args, str):
+    try:
+      args = json.loads(args)
+    except Exception:
+      args = {}
+  if not isinstance(args, dict):
+    args = {}
+  parts = [f'<atem:function_calls>\n<atem:invoke name="{_muse_esc_attr(name)}">\n']
+  for k, v in args.items():
+    if isinstance(v, bool):
+      vs = "true" if v else "false"
+    elif v is None:
+      vs = "null"
+    elif isinstance(v, (dict, list)):
+      vs = _muse_esc(json.dumps(v))
+    else:
+      vs = _muse_esc(v)
+    parts.append(f'<atem:parameter name="{_muse_esc_attr(k)}">{vs}</atem:parameter>\n')
+  parts.append("</atem:invoke>\n</atem:function_calls>")
+  return "".join(parts)
+
+
+def format_muse_prompt(messages: list, tools=None, reasoning_effort: str = "low") -> str:
+  eff = (reasoning_effort or "low").lower()
+  if eff not in REASONING_EFFORT_MAP:
+    eff = "low"
+  instructions = None
+  rest = messages
+  if messages and messages[0].get("role") in ("system", "developer"):
+    instructions = _muse_render_content(messages[0].get("content"))
+    for a, b in [("Reasoning effort", "Reasoning strength"), ("Reasoning Effort", "Reasoning Strength"),
+                 ("reasoning effort", "reasoning strength"), ("REASONING EFFORT", "REASONING STRENGTH")]:
+      instructions = instructions.replace(a, b)
+    rest = messages[1:]
+
+  sys_parts = [
+    "You are an open source large language model trained by Meta Superintelligence Labs",
+    "Knowledge cutoff: 2026-02-28.",
+    f"Current date: {dt.date.today().isoformat()}.",
+  ]
+  if instructions:
+    sys_parts.append(instructions)
+  if tools:
+    sys_parts.append(_muse_render_tool_defs(tools).strip())
+  if "reasoning strength:" not in (instructions or "").lower():
+    sys_parts.append(f"Reasoning strength: {REASONING_EFFORT_MAP[eff]}.")
+  sys_parts.append(_muse_render_recipients(tools).strip())
+
+  out = ["<|begin_of_text|><|start|>system<|message|>", "\n\n".join(sys_parts), "<|eot|>"]
+  for idx, m in enumerate(rest):
+    role = m.get("role", "user")
+    end_tok = "<|eom|>" if (idx + 1 < len(rest) and rest[idx + 1].get("role") == role) else "<|eot|>"
+    if role in ("system", "developer"):
+      out.append(f"<|start|>{role}<|message|>{_muse_render_content(m.get('content'))}<|eot|>")
+    elif role == "user":
+      out.append(f"<|start|>user<|message|>{_muse_render_content(m.get('content'))}<|eot|>")
+    elif role == "tool":
+      tname = m.get("name")
+      if not tname and m.get("tool_call_id"):
+        tcid = m["tool_call_id"]
+        for prev in messages:
+          for tc in prev.get("tool_calls") or []:
+            if tc.get("id") == tcid:
+              tname = tc.get("function", {}).get("name")
+      tname = tname or m.get("tool_call_id") or "tool"
+      out.append(
+        f'<|start|>tool {_muse_esc_header(tname)}<|message|><tool_output name="{_muse_esc_attr(tname)}">\n'
+        f"{_muse_render_content(m.get('content'))}\n</tool_output><|eot|>"
+      )
+    elif role == "assistant":
+      reasoning = m.get("reasoning_content") or m.get("reasoning")
+      if reasoning:
+        out.append(f"<|start|>assistant to=self<|message|>{_muse_esc(reasoning)}<|eom|>")
+      body = _muse_render_content(m.get("content"))
+      tcs = m.get("tool_calls") or []
+      if tcs:
+        if body:
+          out.append(f"<|start|>assistant to=commentary<|message|>{body}<|eom|>")
+        for ti, tc in enumerate(tcs):
+          fname = tc.get("function", {}).get("name", "tool")
+          out.append(f"<|start|>assistant to={_muse_esc_header(fname)}<|message|>{_muse_render_atem(tc)}{end_tok if ti == len(tcs) - 1 else '<|eom|>'}")
+      elif body or not reasoning:
+        out.append(f"<|start|>assistant to=user<|message|>{body}<|eot|>")
+  out.append("<|start|>assistant")
+  return "".join(out)
+
+
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', re.S)
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+
+
+def _parse_atem_calls(body: str):
+  calls = []
+  for m in _ATEM_INVOKE_RE.finditer(body):
+    fname = m.group(1)
+    args = {}
+    for pm in _ATEM_PARAM_RE.finditer(m.group(2)):
+      k, raw_v = pm.group(1), pm.group(2)
+      v = raw_v
+      if raw_v in ("true", "false", "null") or (raw_v and raw_v[0] in "{["):
+        try:
+          v = json.loads(raw_v)
+        except Exception:
+          v = raw_v
+      args[k] = v
+    calls.append({
+      "id": f"call_{uuid.uuid4().hex[:12]}",
+      "type": "function",
+      "function": {"name": fname, "arguments": json.dumps(args)},
+    })
+  return calls
+
+
+def parse_muse_output(raw: str):
+  """Parse Muse-Glimmer channel blocks into (content, reasoning_content, tool_calls)."""
+  cleaned = raw.replace("<|eot|>", "").replace("<|end_of_text|>", "")
+  if "<|message|>" not in cleaned:
+    return cleaned.strip(), None, []
+  segs = cleaned.split("<|eom|>")
+  reasoning_parts, content_parts, tool_calls = [], [], []
+  for seg in segs:
+    s = seg.strip()
+    if not s:
+      continue
+    if "<|message|>" in s:
+      hdr, body = s.split("<|message|>", 1)
+      m_to = re.search(r"to=([^\s<]+)", hdr)
+      recip = m_to.group(1) if m_to else "user"
+    else:
+      recip, body = "user", s
+    if recip == "self":
+      if body:
+        reasoning_parts.append(body)
+    elif recip in ("user", "commentary"):
+      if body:
+        content_parts.append(body)
+    else:
+      calls = _parse_atem_calls(body)
+      if calls:
+        tool_calls.extend(calls)
+      elif body:
+        content_parts.append(body)
+  content = "\n".join(content_parts) if content_parts else ("" if not tool_calls else None)
+  reasoning = "\n".join(reasoning_parts) if reasoning_parts else None
+  return content, reasoning, tool_calls
+
+
+class Metrics:
+  """Thread-safe Prometheus counters scraped by Local AI (/metrics)."""
+
+  def __init__(self):
+    self._lock = threading.Lock()
+    self.prompt_tokens = 0
+    self.gen_tokens = 0
+    self.requests = 0
+    self.prefill_tokens = 0
+    self.prefill_seconds = 0.0
+    self.running = 0
+    self.waiting = 0
+
+  def start_req(self):
+    with self._lock:
+      self.waiting += 1
+
+  def begin_gpu(self):
+    with self._lock:
+      self.waiting = max(0, self.waiting - 1)
+      self.running += 1
+
+  def add_prefill(self, n_tok: int, secs: float):
+    with self._lock:
+      self.prompt_tokens += n_tok
+      self.prefill_tokens += n_tok
+      self.prefill_seconds += max(0.0, secs)
+
+  def add_gen(self, n_tok: int):
+    with self._lock:
+      self.gen_tokens += n_tok
+
+  def finish_req(self, ok: bool = True):
+    with self._lock:
+      self.running = max(0, self.running - 1)
+      if ok:
+        self.requests += 1
+
+  def render(self, model: str) -> str:
+    with self._lock:
+      return (
+        f"process_start_time_seconds {START_TIME:.3f}\n"
+        f'vllm:prompt_tokens_total{{model_name="{model}"}} {self.prompt_tokens}\n'
+        f'vllm:generation_tokens_total{{model_name="{model}"}} {self.gen_tokens}\n'
+        f'vllm:request_success_total{{model_name="{model}",finished_reason="stop"}} {self.requests}\n'
+        f'vllm:engine_prefill_tokens_sum{{model_name="{model}"}} {self.prefill_tokens}\n'
+        f'vllm:engine_prefill_seconds_sum{{model_name="{model}"}} {self.prefill_seconds:.6f}\n'
+        f'vllm:num_requests_running{{model_name="{model}"}} {self.running}\n'
+        f'vllm:num_requests_waiting{{model_name="{model}"}} {self.waiting}\n'
+      )
+
+
 class MuseEngine:
   """V3 Max Muse-Glimmer-1.5-30B (EXL3 3.0bpw) + DFlash-2 (EXL3 2.8bpw, K=16)."""
 
@@ -61,8 +367,10 @@ class MuseEngine:
 
     self.np = np
     self.served_name = served_name
+    self.max_ctx = max_ctx
     self.spec = spec
     self.lock = threading.Lock()
+    self.metrics = Metrics()
     rmg.MODEL_DIR = model_dir
     rmd.DRAFT_DIR = draft_dir
 
@@ -346,28 +654,210 @@ class MuseEngine:
     self.global_splits = 27 if (kb, vb) == (3, 2) else 9
     tgt.alloc_kv(kb, vb, max_ctx, n_sinks=8, n_recent=64, comp_a=0.65)
     df.get_verify_graph(16, True, self.global_splits)
+    df.get_verify_graph(16, False, self.global_splits)
     get_draft_graph(16)
 
-  def generate_chat(self, messages, max_tokens: int = 256):
-    parts = []
-    for m in messages:
-      role = m.get("role", "user")
-      content = m.get("content", "")
-      if isinstance(content, list):
-        content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
-      if role == "system":
-        parts.append(f"System: {content}")
-      elif role == "assistant":
-        parts.append(f"Assistant: {content}")
-      else:
-        parts.append(content)
-    prompt = "\n\n".join(p for p in parts if p)
+  def _run_tokens(self, prompt_ids: list, max_new: int, on_batch=None):
+    """Run DFlash-2 speculative decode (or M=1 base), invoking on_batch(new_ids) per round."""
+    t, df, np = self.tgt, self.df, self.np
+    n = len(prompt_ids)
+    t_pf0 = time.perf_counter()
+    if self.spec:
+      for off in range(0, n, df.BLK):
+        chunk = prompt_ids[off:off + df.BLK]
+        m = len(chunk)
+        gva = df.get_verify_graph(m, False, self.global_splits)
+        emb = (t.embed_mm[chunk].astype(np.uint32) << 16).view(np.float32)
+        t.ctx.synchronize()
+        t.ctx.mapped_mv[t.d_io_off:t.d_io_off + 16] = struct.pack("<iiii", off, off + m, 0, 0)
+        t.ctx.ace.h2d(t.d_resid, emb.tobytes())
+        t.ctx._submit(t.ctx._pushbuf(gva))
+        t.ctx.synchronize()
+        df.update_draft_kv(m, off)
+      t.ctx.synchronize()
+      t_pf = max(1e-6, time.perf_counter() - t_pf0)
+      anchor = struct.unpack("<i", bytes(t.ctx.mapped_mv[t.d_io_off + 64:t.d_io_off + 68]))[0]
+      self.metrics.add_prefill(n, t_pf)
+
+      g_ver16 = df.get_verify_graph(df.BLK, True, self.global_splits)
+      gen = [anchor]
+      self.metrics.add_gen(1)
+      if on_batch and anchor not in t.EOS_IDS:
+        on_batch([anchor])
+      pos = n
+      t_dec0 = time.perf_counter()
+      while len(gen) < max_new and anchor not in t.EOS_IDS:
+        draft_ids = df.draft_block(anchor, pos)
+        emb = (t.embed_mm[draft_ids].astype(np.uint32) << 16).view(np.float32)
+        t.ctx.mapped_mv[t.d_io_off:t.d_io_off + 16] = struct.pack("<iiii", pos, pos + df.BLK, 0, 0)
+        t.ctx.ace.h2d(t.d_resid, emb.tobytes())
+        t.ctx._submit(t.ctx._pushbuf(g_ver16))
+        t.ctx.synchronize()
+        preds = struct.unpack("<16i", bytes(t.ctx.mapped_mv[t.d_io_off + 64:t.d_io_off + 128]))
+
+        n_acc = 1
+        for i in range(df.BLK - 1):
+          if preds[i] == draft_ids[i + 1]:
+            n_acc += 1
+          else:
+            break
+        accepted = draft_ids[1:n_acc] + [preds[n_acc - 1]]
+        df.update_draft_kv(n_acc, pos)
+        pos += n_acc
+
+        emitted = []
+        for tok in accepted:
+          gen.append(tok)
+          self.metrics.add_gen(1)
+          if tok in t.EOS_IDS:
+            break
+          emitted.append(tok)
+          if len(gen) >= max_new:
+            break
+        if on_batch and emitted:
+          on_batch(emitted)
+        anchor = gen[-1]
+      t_dec = max(1e-6, time.perf_counter() - t_dec0)
+      return gen, n, t_pf, t_dec
+
+    # Non-speculative M=1 fallback
+    t.get_graph(1, True, 72)
+    nxt, _, t_pf = t.prefill(prompt_ids, global_splits=72)
+    self.metrics.add_prefill(n, t_pf)
+    gen = [nxt]
+    self.metrics.add_gen(1)
+    if on_batch and nxt not in t.EOS_IDS:
+      on_batch([nxt])
+    pos = n
+    t_dec0 = time.perf_counter()
+    while len(gen) < max_new and nxt not in t.EOS_IDS:
+      nxt = t.step(nxt, pos, global_splits=72)
+      pos += 1
+      gen.append(nxt)
+      self.metrics.add_gen(1)
+      if on_batch and nxt not in t.EOS_IDS:
+        on_batch([nxt])
+    t_dec = max(1e-6, time.perf_counter() - t_dec0)
+    return gen, n, t_pf, t_dec
+
+  def handle_chat(self, req: dict, send_chunk=None):
+    messages = req.get("messages") or []
+    tools = req.get("tools")
+    effort = req.get("reasoning_effort") or "low"
+    max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 2048)
+    max_tok = max(1, min(max_tok, 32768))
+
+    prompt = format_muse_prompt(messages, tools=tools, reasoning_effort=effort)
+    prompt_ids = self.tgt.tok.encode(prompt, add_special_tokens=False).ids
+    if len(prompt_ids) + 16 > self.max_ctx:
+      raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
+
+    self.metrics.start_req()
+    ok = False
     with self.lock:
-      if self.spec:
-        out = self.df.generate_spec(prompt, max_new=max_tokens, global_splits=self.global_splits)
-        return out["text"], len(out["gen_ids"]), out["decode_tps"], out.get("prefill_tps", 0.0)
-      out = self.tgt.generate(prompt, max_new=max_tokens)
-      return out["text"], len(out["gen_ids"]), out["decode_tps"], out.get("prefill_tps", 0.0)
+      self.metrics.begin_gpu()
+      try:
+        if send_chunk is None:
+          gen, n_pf, t_pf, t_dec = self._run_tokens(prompt_ids, max_tok)
+          raw = self.tgt.tok.decode(gen, skip_special_tokens=False)
+          content, reasoning, tool_calls = parse_muse_output(raw)
+          finish = "tool_calls" if tool_calls else ("length" if len(gen) >= max_tok and gen[-1] not in self.tgt.EOS_IDS else "stop")
+          ok = True
+          return {
+            "content": content,
+            "reasoning_content": reasoning,
+            "tool_calls": tool_calls,
+            "finish_reason": finish,
+            "prompt_tokens": n_pf,
+            "completion_tokens": len(gen),
+            "decode_tps": max(1, len(gen) - 1) / t_dec,
+            "prefill_tps": n_pf / t_pf,
+          }
+
+        # Streaming state machine: decode full prefix each round to preserve UTF-8 / multi-token boundaries
+        acc_ids = []
+        state = {"pos": 0, "mode": "hdr", "recip": "user", "buf": "", "tool_buf": "", "tool_calls": []}
+
+        def on_batch(new_ids):
+          acc_ids.extend(new_ids)
+          full = self.tgt.tok.decode(acc_ids, skip_special_tokens=False)
+          # Never split mid-special-token ("<|...")
+          cut = len(full)
+          lt = full.rfind("<|")
+          if lt >= state["pos"] and ">" not in full[lt:]:
+            cut = lt
+          delta = full[state["pos"]:cut]
+          if not delta:
+            return
+          state["pos"] = cut
+          buf = state["buf"] + delta
+          state["buf"] = ""
+          while buf:
+            if state["mode"] == "hdr":
+              mi = buf.find("<|message|>")
+              if mi < 0:
+                # If no special tag arrives in first 64 chars, treat as direct user content
+                if len(buf) > 64 and "<|" not in buf and "to=" not in buf:
+                  state["mode"] = "body"
+                  state["recip"] = "user"
+                  send_chunk({"content": buf})
+                  buf = ""
+                else:
+                  state["buf"] = buf
+                  buf = ""
+                break
+              hdr = buf[:mi]
+              m_to = re.search(r"to=([^\s<]+)", hdr)
+              state["recip"] = m_to.group(1) if m_to else "user"
+              state["mode"] = "body"
+              state["tool_buf"] = ""
+              buf = buf[mi + len("<|message|>"):]
+            else:
+              ei = buf.find("<|eom|>")
+              ti = buf.find("<|eot|>")
+              stop_i = min(x for x in (ei, ti) if x >= 0) if (ei >= 0 or ti >= 0) else -1
+              piece = buf if stop_i < 0 else buf[:stop_i]
+              if piece:
+                if state["recip"] == "self":
+                  send_chunk({"reasoning_content": piece})
+                elif state["recip"] in ("user", "commentary"):
+                  send_chunk({"content": piece})
+                else:
+                  state["tool_buf"] += piece
+              if stop_i < 0:
+                buf = ""
+                break
+              if state["recip"] not in ("self", "user", "commentary") and state["tool_buf"]:
+                state["tool_calls"].extend(_parse_atem_calls(state["tool_buf"]))
+                state["tool_buf"] = ""
+              tag_len = len("<|eom|>") if stop_i == ei else len("<|eot|>")
+              buf = buf[stop_i + tag_len:]
+              state["mode"] = "hdr"
+
+        gen, n_pf, t_pf, t_dec = self._run_tokens(prompt_ids, max_tok, on_batch=on_batch)
+        if state["buf"] and state["mode"] == "body":
+          if state["recip"] == "self":
+            send_chunk({"reasoning_content": state["buf"]})
+          elif state["recip"] in ("user", "commentary"):
+            send_chunk({"content": state["buf"]})
+          else:
+            state["tool_buf"] += state["buf"]
+        if state["tool_buf"]:
+          state["tool_calls"].extend(_parse_atem_calls(state["tool_buf"]))
+        if state["tool_calls"]:
+          for ti, tc in enumerate(state["tool_calls"]):
+            send_chunk({"tool_calls": [{"index": ti, **tc}]})
+        finish = "tool_calls" if state["tool_calls"] else ("length" if len(gen) >= max_tok and gen[-1] not in self.tgt.EOS_IDS else "stop")
+        ok = True
+        return {
+          "finish_reason": finish,
+          "prompt_tokens": n_pf,
+          "completion_tokens": len(gen),
+          "decode_tps": max(1, len(gen) - 1) / t_dec,
+          "prefill_tps": n_pf / t_pf,
+        }
+      finally:
+        self.metrics.finish_req(ok=ok)
 
 
 class InklingEngine:
@@ -382,15 +872,16 @@ class InklingEngine:
 
     self.np = np
     self.served_name = served_name
+    self.max_ctx = max_ctx
     self.verify_k = verify_k
     self.spec = spec
     self.lock = threading.Lock()
+    self.metrics = Metrics()
     ri.MODEL_DIR = model_dir
 
     r = ri.Inkling2Runner(model_dir=model_dir)
     self.r = r
 
-    # 2.45 GiB KV arena (fits 200K Q4/K3V2/HybridPass alongside 0.46 GiB bundled MTP!)
     r.ctx.free(r.kv_arena)
     r.ctx.synchronize()
     r.kv_arena_bytes = int(2.45 * 1073741824)
@@ -451,7 +942,6 @@ class InklingEngine:
     r.unembed = upgrade_exl3(r.unembed)
     r._exl3 = launch_fast_exl3
 
-    # Upgraded Inkling-2 kernels
     k_swa_tc_sp = r.mod_ink.kernels["inkling_swa_attn_tc_split_rel_ind_f16"]
     k_swa_tc_rd = r.mod_ink.kernels["inkling_swa_attn_tc_reduce_sink_gate_f16"]
     k_ar_prep = r.mod_ink.kernels["inkling_ar_prep_msg_f32"]
@@ -497,7 +987,6 @@ class InklingEngine:
     d_logits_m = r.ctx.malloc(8 * r.N_VOCAB_PAD * 4)
     d_taps = r.ctx.malloc(r.MAX_M * 4 * r.H * 2)
 
-    # Contiguous CausalConv tail & history slabs for <10us rollback/commit
     r.ctx.free(r.d_tails)
     r.ctx.synchronize()
     n_eff = len(r.schedule)
@@ -751,7 +1240,6 @@ class InklingEngine:
     self.get_graph_v3 = get_graph_v3
     r.get_graph = lambda M, cl: get_graph_v3(M, "last" if cl else "none", False, False, 18)
 
-    # Load bundled 3-layer MTP/DFlare + MarkovHead
     root_cfg = json.loads((r.model_dir / "config.json").read_text())
     mc = root_cfg["mtp_config"]
     self.mH, self.mI, self.mNL = mc["hidden_size"], mc["intermediate_size"], mc["num_hidden_layers"]
@@ -1043,61 +1531,100 @@ class InklingEngine:
       segs.insert(0, f"<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>")
     return self.r.tok.encode("".join(segs), add_special_tokens=False).ids
 
-  def generate_chat(self, messages, max_tokens: int = 256):
+  def handle_chat(self, req: dict, send_chunk=None):
     r = self.r
+    messages = req.get("messages") or []
+    max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 2048)
     prompt_ids = self._format_messages(messages)
+    self.metrics.start_req()
+    ok = False
     with self.lock:
-      r.reset_tails()
-      vk = self.verify_k
-      t_pf0 = time.perf_counter()
-      n = len(prompt_ids)
-      for off in range(0, n, 8):
-        chunk = prompt_ids[off:off + 8]
-        m = len(chunk)
-        is_last = (off + m == n)
-        gva = self.get_graph_v3(m, "last" if is_last else "none", self.spec, False, self.glob_splits)
-        emb = r.lookup_embed(chunk)
-        r.ctx.mapped_mv[r.d_io_off:r.d_io_off + 16] = struct.pack("<iiii", off, off + m, 0, 0)
-        r.ctx.ace.h2d(r.d_emb, emb.tobytes())
-        r.ctx._submit(r.ctx._pushbuf(gva))
-        r.ctx.synchronize()
-        if self.spec:
-          self._commit_and_update_kv(m, off, do_conv_commit=False)
-      t_pf = max(1e-6, time.perf_counter() - t_pf0)
-      anchor = struct.unpack("<i", bytes(r.ctx.mapped_mv[r.d_io_off + 64:r.d_io_off + 68]))[0]
-      gen = [anchor]
-      ctx_len = n
-      t_dec0 = time.perf_counter()
-      if self.spec:
-        g_ver = self.get_graph_v3(vk, "all", True, True, self.glob_splits)
-        while len(gen) < max_tokens and anchor not in r.EOS_IDS:
-          draft = self._draft_block(anchor, ctx_len)
-          emb = r.lookup_embed(draft)
-          r.ctx.mapped_mv[r.d_io_off:r.d_io_off + 16] = struct.pack("<iiii", ctx_len, ctx_len + vk, 0, 0)
+      self.metrics.begin_gpu()
+      try:
+        r.reset_tails()
+        vk = self.verify_k
+        t_pf0 = time.perf_counter()
+        n = len(prompt_ids)
+        for off in range(0, n, 8):
+          chunk = prompt_ids[off:off + 8]
+          m = len(chunk)
+          is_last = (off + m == n)
+          gva = self.get_graph_v3(m, "last" if is_last else "none", self.spec, False, self.glob_splits)
+          emb = r.lookup_embed(chunk)
+          r.ctx.mapped_mv[r.d_io_off:r.d_io_off + 16] = struct.pack("<iiii", off, off + m, 0, 0)
           r.ctx.ace.h2d(r.d_emb, emb.tobytes())
-          r.ctx._submit(r.ctx._pushbuf(g_ver))
+          r.ctx._submit(r.ctx._pushbuf(gva))
           r.ctx.synchronize()
-          preds = list(struct.unpack(f"<{vk}i", bytes(r.ctx.mapped_mv[r.d_io_off + 64:r.d_io_off + 64 + 4 * vk])))
-          n_acc = 1
-          while n_acc < vk and preds[n_acc - 1] == draft[n_acc]:
-            n_acc += 1
-          nxt_tok = preds[n_acc - 1]
-          self._commit_and_update_kv(n_acc, ctx_len, do_conv_commit=True)
-          for i in range(1, n_acc):
+          if self.spec:
+            self._commit_and_update_kv(m, off, do_conv_commit=False)
+        t_pf = max(1e-6, time.perf_counter() - t_pf0)
+        self.metrics.add_prefill(n, t_pf)
+        anchor = struct.unpack("<i", bytes(r.ctx.mapped_mv[r.d_io_off + 64:r.d_io_off + 68]))[0]
+        gen = [anchor]
+        self.metrics.add_gen(1)
+        prev_txt = ""
+        if send_chunk and anchor not in r.EOS_IDS:
+          prev_txt = r.tok.decode(gen, skip_special_tokens=True)
+          if prev_txt:
+            send_chunk({"content": prev_txt})
+        ctx_len = n
+        t_dec0 = time.perf_counter()
+        if self.spec:
+          g_ver = self.get_graph_v3(vk, "all", True, True, self.glob_splits)
+          while len(gen) < max_tokens and anchor not in r.EOS_IDS:
+            draft = self._draft_block(anchor, ctx_len)
+            emb = r.lookup_embed(draft)
+            r.ctx.mapped_mv[r.d_io_off:r.d_io_off + 16] = struct.pack("<iiii", ctx_len, ctx_len + vk, 0, 0)
+            r.ctx.ace.h2d(r.d_emb, emb.tobytes())
+            r.ctx._submit(r.ctx._pushbuf(g_ver))
+            r.ctx.synchronize()
+            preds = list(struct.unpack(f"<{vk}i", bytes(r.ctx.mapped_mv[r.d_io_off + 64:r.d_io_off + 64 + 4 * vk])))
+            n_acc = 1
+            while n_acc < vk and preds[n_acc - 1] == draft[n_acc]:
+              n_acc += 1
+            nxt_tok = preds[n_acc - 1]
+            self._commit_and_update_kv(n_acc, ctx_len, do_conv_commit=True)
+            for i in range(1, n_acc):
+              if len(gen) < max_tokens:
+                gen.append(draft[i])
+                self.metrics.add_gen(1)
             if len(gen) < max_tokens:
-              gen.append(draft[i])
-          if len(gen) < max_tokens:
-            gen.append(nxt_tok)
-          ctx_len += n_acc
-          anchor = nxt_tok
-      else:
-        while len(gen) < max_tokens and anchor not in r.EOS_IDS:
-          anchor = r.step(anchor, ctx_len)
-          ctx_len += 1
-          gen.append(anchor)
-      t_dec = max(1e-6, time.perf_counter() - t_dec0)
-      text = r.tok.decode(gen, skip_special_tokens=True)
-      return text, len(gen), max(1, len(gen) - 1) / t_dec, n / t_pf
+              gen.append(nxt_tok)
+              self.metrics.add_gen(1)
+            ctx_len += n_acc
+            anchor = nxt_tok
+            if send_chunk:
+              cur_txt = r.tok.decode(gen, skip_special_tokens=True)
+              if len(cur_txt) > len(prev_txt):
+                send_chunk({"content": cur_txt[len(prev_txt):]})
+                prev_txt = cur_txt
+        else:
+          while len(gen) < max_tokens and anchor not in r.EOS_IDS:
+            anchor = r.step(anchor, ctx_len)
+            ctx_len += 1
+            gen.append(anchor)
+            self.metrics.add_gen(1)
+            if send_chunk:
+              cur_txt = r.tok.decode(gen, skip_special_tokens=True)
+              if len(cur_txt) > len(prev_txt):
+                send_chunk({"content": cur_txt[len(prev_txt):]})
+                prev_txt = cur_txt
+        t_dec = max(1e-6, time.perf_counter() - t_dec0)
+        text = r.tok.decode(gen, skip_special_tokens=True)
+        finish = "length" if len(gen) >= max_tokens and gen[-1] not in r.EOS_IDS else "stop"
+        ok = True
+        return {
+          "content": text,
+          "reasoning_content": None,
+          "tool_calls": [],
+          "finish_reason": finish,
+          "prompt_tokens": n,
+          "completion_tokens": len(gen),
+          "decode_tps": max(1, len(gen) - 1) / t_dec,
+          "prefill_tps": n / t_pf,
+        }
+      finally:
+        self.metrics.finish_req(ok=ok)
 
 
 def main():
@@ -1124,46 +1651,141 @@ def main():
     engine = InklingEngine(args.model_dir, args.kv, args.max_ctx, served, verify_k=args.verify_k, spec=not args.no_spec)
 
   class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *a):
+      sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {self.address_string()} {fmt % a}\n")
+      sys.stderr.flush()
+
+    def _cors(self):
+      self.send_header("Access-Control-Allow-Origin", "*")
+      self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+      self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
     def _send(self, code, obj):
       body = json.dumps(obj).encode()
       self.send_response(code)
+      self._cors()
       self.send_header("Content-Type", "application/json")
       self.send_header("Content-Length", str(len(body)))
       self.end_headers()
       self.wfile.write(body)
 
+    def _send_text(self, code, text, ctype="text/plain; version=0.0.4; charset=utf-8"):
+      body = text.encode()
+      self.send_response(code)
+      self._cors()
+      self.send_header("Content-Type", ctype)
+      self.send_header("Content-Length", str(len(body)))
+      self.end_headers()
+      self.wfile.write(body)
+
+    def do_OPTIONS(self):
+      self.send_response(204)
+      self._cors()
+      self.send_header("Content-Length", "0")
+      self.end_headers()
+
     def do_GET(self):
-      if self.path in ("/health", "/v1/health"):
+      path = self.path.split("?", 1)[0]
+      if path in ("/health", "/v1/health"):
         return self._send(200, {"status": "ok", "model": served})
-      if self.path == "/v1/models":
-        return self._send(200, {"object": "list", "data": [{"id": served, "object": "model"}]})
+      if path == "/metrics":
+        return self._send_text(200, engine.metrics.render(served))
+      if path == "/v1/models":
+        return self._send(200, {
+          "object": "list",
+          "data": [{
+            "id": served,
+            "object": "model",
+            "created": int(START_TIME),
+            "owned_by": "sybil-solutions",
+            "max_model_len": args.max_ctx,
+          }],
+        })
       self._send(404, {"error": "not found"})
 
     def do_POST(self):
-      if self.path != "/v1/chat/completions":
+      path = self.path.split("?", 1)[0]
+      if path != "/v1/chat/completions":
         return self._send(404, {"error": "not found"})
       n = int(self.headers.get("Content-Length", "0"))
-      req = json.loads(self.rfile.read(n).decode())
-      max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 256)
-      text, n_tok, dec_tps, pf_tps = engine.generate_chat(req.get("messages", []), max_tok)
+      try:
+        req = json.loads(self.rfile.read(n).decode()) if n > 0 else {}
+      except Exception as e:
+        return self._send(400, {"error": {"message": f"Invalid JSON: {e}", "type": "invalid_request_error"}})
+      if not isinstance(req, dict) or not isinstance(req.get("messages"), list) or not req["messages"]:
+        return self._send(400, {"error": {"message": "messages must be a non-empty list", "type": "invalid_request_error"}})
+
       cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
       now = int(time.time())
-      if req.get("stream"):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        chunk = {
-          "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
-          "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-        }
-        self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
-        return
-      self._send(200, {
-        "id": cid, "object": "chat.completion", "created": now, "model": served,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-        "usage": {"completion_tokens": n_tok, "decode_tps": round(dec_tps, 2), "prefill_tps": round(pf_tps, 1)},
-      })
+      try:
+        if req.get("stream"):
+          self.close_connection = True
+          self.send_response(200)
+          self._cors()
+          self.send_header("Content-Type", "text/event-stream")
+          self.send_header("Cache-Control", "no-cache")
+          self.send_header("Connection", "close")
+          self.end_headers()
+          first_sent = [False]
+
+          def emit(delta: dict):
+            if not first_sent[0]:
+              delta = {"role": "assistant", **delta}
+              first_sent[0] = True
+            chunk = {
+              "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
+              "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.flush()
+
+          res = engine.handle_chat(req, send_chunk=emit)
+          end_chunk = {
+            "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": res["finish_reason"]}],
+          }
+          self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode())
+          if (req.get("stream_options") or {}).get("include_usage"):
+            u_chunk = {
+              "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
+              "choices": [],
+              "usage": {
+                "prompt_tokens": res["prompt_tokens"],
+                "completion_tokens": res["completion_tokens"],
+                "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+              },
+            }
+            self.wfile.write(f"data: {json.dumps(u_chunk)}\n\n".encode())
+          self.wfile.write(b"data: [DONE]\n\n")
+          self.wfile.flush()
+          return
+
+        res = engine.handle_chat(req)
+        msg = {"role": "assistant", "content": res["content"]}
+        if res.get("reasoning_content"):
+          msg["reasoning_content"] = res["reasoning_content"]
+        if res.get("tool_calls"):
+          msg["tool_calls"] = res["tool_calls"]
+        self._send(200, {
+          "id": cid,
+          "object": "chat.completion",
+          "created": now,
+          "model": served,
+          "choices": [{"index": 0, "message": msg, "finish_reason": res["finish_reason"]}],
+          "usage": {
+            "prompt_tokens": res["prompt_tokens"],
+            "completion_tokens": res["completion_tokens"],
+            "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+            "decode_tps": round(res["decode_tps"], 2),
+            "prefill_tps": round(res["prefill_tps"], 1),
+          },
+        })
+      except ValueError as e:
+        self._send(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+      except Exception as e:
+        self._send(500, {"error": {"message": str(e), "type": "server_error"}})
 
   srv = ThreadingHTTPServer((args.host, args.port), Handler)
   print(f"[rtx5060ti-exl3-usb] Serving {served} on http://{args.host}:{args.port}/v1 (ctx={args.max_ctx}, kv={args.kv}, spec={not args.no_spec})", flush=True)
