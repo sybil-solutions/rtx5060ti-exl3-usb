@@ -21,11 +21,14 @@ import datetime as dt
 import json
 import math
 import os
+import queue
 import re
+import signal
 import struct
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -656,6 +659,11 @@ class MuseEngine:
     df.get_verify_graph(16, True, self.global_splits)
     df.get_verify_graph(16, False, self.global_splits)
     get_draft_graph(16)
+    # Warmup on main thread before opening HTTP port (proves BAR1/DMA + DFlash-2 healthy!)
+    w = self.handle_chat({"messages": [{"role": "user", "content": "Say OK."}], "reasoning_effort": "low", "max_tokens": 32})
+    print(f"[MuseGlimmer] Warmup OK: {w['content']!r} ({w['decode_tps']:.1f} tok/s)", flush=True)
+    # Reset metrics so warmup doesn't pollute user stats
+    self.metrics = Metrics()
 
   def _run_tokens(self, prompt_ids: list, max_new: int, on_batch=None):
     """Run DFlash-2 speculative decode (or M=1 base), invoking on_batch(new_ids) per round."""
@@ -1650,6 +1658,20 @@ def main():
   else:
     engine = InklingEngine(args.model_dir, args.kv, args.max_ctx, served, verify_k=args.verify_k, spec=not args.no_spec)
 
+  # Dedicated main-thread GPU job queue: all libusb/ASM2464/tgcu calls execute strictly
+  # on the main thread that initialized the GPU context, while HTTP handlers serve concurrently.
+  job_q = queue.Queue()
+  stop_ev = threading.Event()
+
+  def run_on_gpu(req: dict, send_chunk=None):
+    done = threading.Event()
+    box = {}
+    job_q.put((req, send_chunk, done, box))
+    done.wait()
+    if "err" in box:
+      raise box["err"]
+    return box["res"]
+
   class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1707,11 +1729,12 @@ def main():
 
     def do_POST(self):
       path = self.path.split("?", 1)[0]
+      n = int(self.headers.get("Content-Length", "0"))
+      raw_body = self.rfile.read(n) if n > 0 else b""
       if path != "/v1/chat/completions":
         return self._send(404, {"error": "not found"})
-      n = int(self.headers.get("Content-Length", "0"))
       try:
-        req = json.loads(self.rfile.read(n).decode()) if n > 0 else {}
+        req = json.loads(raw_body.decode()) if raw_body else {}
       except Exception as e:
         return self._send(400, {"error": {"message": f"Invalid JSON: {e}", "type": "invalid_request_error"}})
       if not isinstance(req, dict) or not isinstance(req.get("messages"), list) or not req["messages"]:
@@ -1741,7 +1764,7 @@ def main():
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             self.wfile.flush()
 
-          res = engine.handle_chat(req, send_chunk=emit)
+          res = run_on_gpu(req, send_chunk=emit)
           end_chunk = {
             "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
             "choices": [{"index": 0, "delta": {}, "finish_reason": res["finish_reason"]}],
@@ -1762,7 +1785,7 @@ def main():
           self.wfile.flush()
           return
 
-        res = engine.handle_chat(req)
+        res = run_on_gpu(req)
         msg = {"role": "assistant", "content": res["content"]}
         if res.get("reasoning_content"):
           msg["reasoning_content"] = res["reasoning_content"]
@@ -1785,11 +1808,36 @@ def main():
       except ValueError as e:
         self._send(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
       except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
         self._send(500, {"error": {"message": str(e), "type": "server_error"}})
 
   srv = ThreadingHTTPServer((args.host, args.port), Handler)
+  srv.daemon_threads = True
+
+  def _sig(*_):
+    stop_ev.set()
+    job_q.put(None)
+
+  signal.signal(signal.SIGTERM, _sig)
+  signal.signal(signal.SIGINT, _sig)
+
+  http_thr = threading.Thread(target=srv.serve_forever, daemon=True)
+  http_thr.start()
   print(f"[rtx5060ti-exl3-usb] Serving {served} on http://{args.host}:{args.port}/v1 (ctx={args.max_ctx}, kv={args.kv}, spec={not args.no_spec})", flush=True)
-  srv.serve_forever()
+
+  while not stop_ev.is_set():
+    item = job_q.get()
+    if item is None:
+      break
+    req, send_chunk, done, box = item
+    try:
+      box["res"] = engine.handle_chat(req, send_chunk=send_chunk)
+    except Exception as e:
+      box["err"] = e
+    finally:
+      done.set()
+  srv.shutdown()
 
 
 if __name__ == "__main__":
