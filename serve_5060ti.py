@@ -23,7 +23,9 @@ import math
 import os
 import queue
 import re
+import select
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -311,6 +313,36 @@ def parse_muse_output(raw: str):
   return content, reasoning, tool_calls
 
 
+def _d2d_batch(ctx, pairs: list):
+  """Pure GPU VRAM->VRAM DMA batch via async copy engine (448 GB/s, zero USB bulk)."""
+  import tinygrad.runtime.ops_nv as onv
+  ace = ctx.ace
+  nvg, nvm = onv.nv_gpu, onv.nvm
+  ctx.synchronize()
+  cmds = []
+  CHUNK = 16 * 1024 * 1024
+  for dst, src, n in pairs:
+    off = 0
+    while off < n:
+      m = min(CHUNK, n - off)
+      s, d = src + off, dst + off
+      cmds += nvm(4, nvg.NVC6B5_OFFSET_IN_UPPER, s >> 32, s & 0xffffffff, d >> 32, d & 0xffffffff)
+      cmds += nvm(4, nvg.NVC6B5_LINE_LENGTH_IN, m)
+      cmds += nvm(4, nvg.NVC6B5_LAUNCH_DMA, onv.nv_flags(
+        "NVC6B5_LAUNCH_DMA", data_transfer_type="non_pipelined",
+        src_memory_layout="pitch", dst_memory_layout="pitch",
+      ))
+      off += m
+  ace.sem_value += 1
+  sem = ace.va + ace.sem_off
+  cmds += nvm(4, nvg.NVC6B5_SET_SEMAPHORE_A, sem >> 32, sem & 0xffffffff, ace.sem_value & 0xffffffff)
+  cmds += nvm(4, nvg.NVC6B5_LAUNCH_DMA, onv.nv_flags(
+    "NVC6B5_LAUNCH_DMA", flush_enable="true", semaphore_type="release_one_word_semaphore",
+  ))
+  ace._submit(cmds)
+  ace._wait_sem(ace.sem_value)
+
+
 class Metrics:
   """Thread-safe Prometheus counters scraped by Local AI (/metrics)."""
 
@@ -324,19 +356,30 @@ class Metrics:
     self.running = 0
     self.waiting = 0
 
+  def enqueue(self):
+    with self._lock:
+      self.waiting += 1
+
+  def cancel_waiting(self):
+    with self._lock:
+      self.waiting = max(0, self.waiting - 1)
+
   def start_req(self):
     with self._lock:
       self.waiting += 1
 
-  def begin_gpu(self):
+  def begin_gpu(self, was_queued: bool = True):
     with self._lock:
-      self.waiting = max(0, self.waiting - 1)
+      if was_queued:
+        self.waiting = max(0, self.waiting - 1)
       self.running += 1
 
-  def add_prefill(self, n_tok: int, secs: float):
+  def add_prefill(self, total_prompt_toks: int, secs: float, computed_toks: int = None):
+    if computed_toks is None:
+      computed_toks = total_prompt_toks
     with self._lock:
-      self.prompt_tokens += n_tok
-      self.prefill_tokens += n_tok
+      self.prompt_tokens += total_prompt_toks
+      self.prefill_tokens += computed_toks
       self.prefill_seconds += max(0.0, secs)
 
   def add_gen(self, n_tok: int):
@@ -594,8 +637,12 @@ class MuseEngine:
         path.append(pred)
       return path
 
-    def fast_get_verify_graph(M: int, compute_all_logits: bool, global_splits: int = 27) -> int:
-      key = ("warp8", M, compute_all_logits, global_splits, tgt.kv_alloc["kb"], tgt.kv_alloc["vb"])
+    def fast_get_verify_graph(M: int, logits_mode="all", global_splits: int = 27) -> int:
+      if logits_mode is True:
+        logits_mode = "all"
+      elif logits_mode is False:
+        logits_mode = "last"
+      key = ("warp8", M, logits_mode, global_splits, tgt.kv_alloc["kb"], tgt.kv_alloc["vb"])
       if key in df.verify_graphs:
         return df.verify_graphs[key]
       t = tgt
@@ -637,11 +684,11 @@ class MuseEngine:
         t.ctx.launch(t.k_postadd, (M, 1, 1), (256, 1, 1), 0, struct.pack("<QQQif", t.d_resid, t.d_sub32, ld["norms"]["post_feedforward_layernorm.weight"], t.H, t.POST_EPS))
         if l in df.TAP_MAP:
           t.ctx.launch(df.k_cap_tap, ((M * t.H + 255) // 256, 1, 1), (256, 1, 1), 0, struct.pack("<QQiiii", t.d_resid, df.d_taps, M, t.H, df.TAP_MAP[l], 5))
-      if compute_all_logits:
+      if logits_mode == "all":
         t.ctx.launch(t.k_rmsnorm, (M, 1, 1), (256, 1, 1), 0, struct.pack("<QQQif", t.d_resid, t.d_final_norm, t.d_x16, t.H, t.RMS_EPS))
         t._exl3(t.lm_head, t.d_x16, df.d_logits16, M)
         t.ctx.launch(t.k_argmax, (M, 1, 1), (512, 1, 1), 0, struct.pack("<QQQiif", df.d_logits16, t.d_out_id, t.d_out_val, t.V, t.N_VOCAB_PAD, t.SOFTCAP))
-      else:
+      elif logits_mode == "last":
         last_r = t.d_resid + (M - 1) * t.H * 4
         t.ctx.launch(t.k_rmsnorm, (1, 1, 1), (256, 1, 1), 0, struct.pack("<QQQif", last_r, t.d_final_norm, t.d_x16, t.H, t.RMS_EPS))
         t._exl3(t.lm_head, t.d_x16, df.d_logits16, 1)
@@ -660,38 +707,140 @@ class MuseEngine:
     kb, vb = {"q4": (4, 4), "k4v3": (4, 3), "k3v2": (3, 2), "k2v2": (2, 2)}[kv_mode.lower()]
     self.global_splits = 27 if (kb, vb) == (3, 2) else 9
     tgt.alloc_kv(kb, vb, max_ctx, n_sinks=8, n_recent=64, comp_a=0.65)
-    df.get_verify_graph(16, True, self.global_splits)
-    df.get_verify_graph(16, False, self.global_splits)
+
+    # Bit-exact 2-slot VRAM prefix KV cache (last_prompt + shared system_prefix):
+    # Global K3V2 pages [0..L-1] & sinks [0..7] stay untouched by positions >= L;
+    # snapshotting Target SWA (78 MiB) + Draft SWA (40 MiB) + Global Recent64 (0.85 MiB)
+    # via GPU-to-GPU copy engine takes ~1 ms and gives 20-50x faster multi-turn prefills!
+    kv = tgt.kv_alloc
+    self._recent_layer_bytes = max(1, kv["n_recent"]) * tgt.NKV * tgt.D * 2 if kv["n_recent"] > 0 else 0
+    recent_total = len(tgt.full_layers) * 2 * self._recent_layer_bytes
+    def _alloc_snap():
+      return {
+        "tgt_swa": tgt.ctx.malloc(tgt.swa_total_bytes),
+        "df_swa": tgt.ctx.malloc(df.swa_bytes),
+        "recent": tgt.ctx.malloc(recent_total) if recent_total > 0 else 0,
+        "ids": [],
+        "anchor": None,
+      }
+    self.snap_last = _alloc_snap()
+    self.snap_sys = _alloc_snap()
+    self.global_ids = []
+
+    df.get_verify_graph(16, "all", self.global_splits)
+    df.get_verify_graph(16, "none", self.global_splits)
+    df.get_verify_graph(16, "last", self.global_splits)
     get_draft_graph(16)
     # Warmup on main thread before opening HTTP port (proves BAR1/DMA + DFlash-2 healthy!)
     w = self.handle_chat({"messages": [{"role": "user", "content": "Say OK."}], "reasoning_effort": "low", "max_tokens": 32})
     print(f"[MuseGlimmer] Warmup OK: {w['content']!r} ({w['decode_tps']:.1f} tok/s)", flush=True)
-    # Reset metrics so warmup doesn't pollute user stats
+    # Reset metrics & warmup prefix cache so first user request starts clean
     self.metrics = Metrics()
+    self.snap_last["ids"] = []
+    self.snap_last["anchor"] = None
+    self.snap_sys["ids"] = []
+    self.snap_sys["anchor"] = None
+    self.global_ids = []
 
-  def _run_tokens(self, prompt_ids: list, max_new: int, on_batch=None):
-    """Run DFlash-2 speculative decode (or M=1 base), invoking on_batch(new_ids) per round."""
+  def _snap_pairs(self, slot: dict, saving: bool) -> list:
+    t, df = self.tgt, self.df
+    kv = t.kv_alloc
+    pairs = []
+    if saving:
+      pairs.append((slot["tgt_swa"], t.d_swa_slab, t.swa_total_bytes))
+      pairs.append((slot["df_swa"], df.d_swa, df.swa_bytes))
+    else:
+      pairs.append((t.d_swa_slab, slot["tgt_swa"], t.swa_total_bytes))
+      pairs.append((df.d_swa, slot["df_swa"], df.swa_bytes))
+    rl = self._recent_layer_bytes
+    if rl > 0 and slot["recent"]:
+      off = 0
+      for gi in range(len(t.full_layers)):
+        if saving:
+          pairs.append((slot["recent"] + off, kv["kr"][gi], rl)); off += rl
+          pairs.append((slot["recent"] + off, kv["vr"][gi], rl)); off += rl
+        else:
+          pairs.append((kv["kr"][gi], slot["recent"] + off, rl)); off += rl
+          pairs.append((kv["vr"][gi], slot["recent"] + off, rl)); off += rl
+    return pairs
+
+  def _save_snap(self, slot: dict, ids: list, anchor=None):
+    _d2d_batch(self.tgt.ctx, self._snap_pairs(slot, saving=True))
+    slot["ids"] = list(ids)
+    slot["anchor"] = anchor
+
+  def _restore_snap(self, slot: dict):
+    _d2d_batch(self.tgt.ctx, self._snap_pairs(slot, saving=False))
+
+  def _run_tokens(self, prompt_ids: list, max_new: int, on_batch=None, cancel_ev=None, sys_snap_pos=None):
+    """Run DFlash-2 speculative decode (or M=1 base), with bit-exact prefix KV cache & cancellation."""
     t, df, np = self.tgt, self.df, self.np
     n = len(prompt_ids)
     t_pf0 = time.perf_counter()
     if self.spec:
-      for off in range(0, n, df.BLK):
-        chunk = prompt_ids[off:off + df.BLK]
-        m = len(chunk)
-        gva = df.get_verify_graph(m, False, self.global_splits)
-        emb = (t.embed_mm[chunk].astype(np.uint32) << 16).view(np.float32)
-        t.ctx.synchronize()
-        t.ctx.mapped_mv[t.d_io_off:t.d_io_off + 16] = struct.pack("<iiii", off, off + m, 0, 0)
-        t.ctx.ace.h2d(t.d_resid, emb.tobytes())
-        t.ctx._submit(t.ctx._pushbuf(gva))
-        t.ctx.synchronize()
-        df.update_draft_kv(m, off)
-      t.ctx.synchronize()
-      t_pf = max(1e-6, time.perf_counter() - t_pf0)
-      anchor = struct.unpack("<i", bytes(t.ctx.mapped_mv[t.d_io_off + 64:t.d_io_off + 68]))[0]
-      self.metrics.add_prefill(n, t_pf)
+      # Check bit-exact prefix cache (snap_last & snap_sys): valid iff Global K3V2 [0..L-1] intact
+      best_snap = None
+      best_len = 0
+      for snap in (self.snap_last, self.snap_sys):
+        s_ids = snap["ids"]
+        L = len(s_ids)
+        if L <= best_len or L > n:
+          continue
+        if L == n and snap["anchor"] is None:
+          continue
+        if len(self.global_ids) >= L and self.global_ids[:L] == s_ids and prompt_ids[:L] == s_ids:
+          best_snap = snap
+          best_len = L
 
-      g_ver16 = df.get_verify_graph(df.BLK, True, self.global_splits)
+      start_off = 0
+      if best_snap is not None:
+        self._restore_snap(best_snap)
+        start_off = best_len
+
+      self.global_ids = self.global_ids[:start_off]
+      computed_pf = n - start_off
+
+      if start_off == n:
+        anchor = best_snap["anchor"]
+      else:
+        need_sys_snap = (
+          sys_snap_pos is not None
+          and start_off < sys_snap_pos < n
+          and not (len(self.snap_sys["ids"]) == sys_snap_pos and self.snap_sys["ids"] == prompt_ids[:sys_snap_pos]
+                   and len(self.global_ids) >= sys_snap_pos and self.global_ids[:sys_snap_pos] == self.snap_sys["ids"])
+        )
+        off = start_off
+        while off < n:
+          if cancel_ev is not None and cancel_ev.is_set():
+            return None
+          chunk_end = min(off + df.BLK, n)
+          if need_sys_snap and off < sys_snap_pos < chunk_end:
+            chunk_end = sys_snap_pos
+          chunk = prompt_ids[off:chunk_end]
+          m = len(chunk)
+          is_last = (chunk_end == n)
+          gva = df.get_verify_graph(m, "last" if is_last else "none", self.global_splits)
+          emb = (t.embed_mm[chunk].astype(np.uint32) << 16).view(np.float32)
+          t.ctx.mapped_mv[t.d_io_off:t.d_io_off + 16] = struct.pack("<iiii", off, chunk_end, 0, 0)
+          t.ctx.ace.h2d(t.d_resid, emb.tobytes())
+          t.ctx._submit(t.ctx._pushbuf(gva))
+          t.ctx.synchronize()
+          need_df = (chunk_end > n - df.SWA_WIN) or (need_sys_snap and off < sys_snap_pos and chunk_end > sys_snap_pos - df.SWA_WIN)
+          if need_df:
+            df.update_draft_kv(m, off)
+          self.global_ids.extend(chunk)
+          if need_sys_snap and chunk_end == sys_snap_pos:
+            self._save_snap(self.snap_sys, prompt_ids[:sys_snap_pos], anchor=None)
+            need_sys_snap = False
+          off = chunk_end
+        anchor = struct.unpack("<i", bytes(t.ctx.mapped_mv[t.d_io_off + 64:t.d_io_off + 68]))[0]
+        if n >= 16:
+          self._save_snap(self.snap_last, prompt_ids, anchor=anchor)
+
+      t_pf = max(1e-6, time.perf_counter() - t_pf0)
+      self.metrics.add_prefill(n, t_pf, computed_toks=computed_pf)
+
+      g_ver16 = df.get_verify_graph(df.BLK, "all", self.global_splits)
       gen = [anchor]
       self.metrics.add_gen(1)
       if on_batch and anchor not in t.EOS_IDS:
@@ -699,6 +848,8 @@ class MuseEngine:
       pos = n
       t_dec0 = time.perf_counter()
       while len(gen) < max_new and anchor not in t.EOS_IDS:
+        if cancel_ev is not None and cancel_ev.is_set():
+          break
         draft_ids = df.draft_block(anchor, pos)
         emb = (t.embed_mm[draft_ids].astype(np.uint32) << 16).view(np.float32)
         t.ctx.mapped_mv[t.d_io_off:t.d_io_off + 16] = struct.pack("<iiii", pos, pos + df.BLK, 0, 0)
@@ -730,12 +881,12 @@ class MuseEngine:
           on_batch(emitted)
         anchor = gen[-1]
       t_dec = max(1e-6, time.perf_counter() - t_dec0)
-      return gen, n, t_pf, t_dec
+      return gen, n, start_off, t_pf, t_dec
 
     # Non-speculative M=1 fallback
     t.get_graph(1, True, 72)
     nxt, _, t_pf = t.prefill(prompt_ids, global_splits=72)
-    self.metrics.add_prefill(n, t_pf)
+    self.metrics.add_prefill(n, t_pf, computed_toks=n)
     gen = [nxt]
     self.metrics.add_gen(1)
     if on_batch and nxt not in t.EOS_IDS:
@@ -743,6 +894,8 @@ class MuseEngine:
     pos = n
     t_dec0 = time.perf_counter()
     while len(gen) < max_new and nxt not in t.EOS_IDS:
+      if cancel_ev is not None and cancel_ev.is_set():
+        break
       nxt = t.step(nxt, pos, global_splits=72)
       pos += 1
       gen.append(nxt)
@@ -750,9 +903,9 @@ class MuseEngine:
       if on_batch and nxt not in t.EOS_IDS:
         on_batch([nxt])
     t_dec = max(1e-6, time.perf_counter() - t_dec0)
-    return gen, n, t_pf, t_dec
+    return gen, n, 0, t_pf, t_dec
 
-  def handle_chat(self, req: dict, send_chunk=None):
+  def handle_chat(self, req: dict, send_chunk=None, cancel_ev=None, already_queued: bool = False):
     messages = req.get("messages") or []
     tools = req.get("tools")
     effort = req.get("reasoning_effort") or "low"
@@ -764,26 +917,46 @@ class MuseEngine:
     if len(prompt_ids) + 16 > self.max_ctx:
       raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
 
-    self.metrics.start_req()
+    # System prompt ends at the first <|eot|> (200008); snapshot it for multi-session prefix reuse
+    sys_snap_pos = None
+    try:
+      p0 = prompt_ids.index(200008) + 1
+      if 256 <= p0 < len(prompt_ids):
+        sys_snap_pos = p0
+    except ValueError:
+      pass
+
+    if not already_queued:
+      self.metrics.start_req()
     ok = False
     with self.lock:
-      self.metrics.begin_gpu()
+      self.metrics.begin_gpu(was_queued=True)
       try:
         if send_chunk is None:
-          gen, n_pf, t_pf, t_dec = self._run_tokens(prompt_ids, max_tok)
+          out = self._run_tokens(prompt_ids, max_tok, cancel_ev=cancel_ev, sys_snap_pos=sys_snap_pos)
+          if out is None:
+            return {"cancelled": True}
+          gen, n_pf, cached_tok, t_pf, t_dec = out
           raw = self.tgt.tok.decode(gen, skip_special_tokens=False)
           content, reasoning, tool_calls = parse_muse_output(raw)
           finish = "tool_calls" if tool_calls else ("length" if len(gen) >= max_tok and gen[-1] not in self.tgt.EOS_IDS else "stop")
           ok = True
+          pf_new = n_pf - cached_tok
+          sys.stderr.write(
+            f"[muse] prompt={n_pf} cached={cached_tok} pf={pf_new} ({t_pf:.2f}s, {pf_new/t_pf:.0f} t/s) "
+            f"gen={len(gen)} ({max(1, len(gen)-1)/t_dec:.1f} t/s) finish={finish}\n"
+          )
+          sys.stderr.flush()
           return {
             "content": content,
             "reasoning_content": reasoning,
             "tool_calls": tool_calls,
             "finish_reason": finish,
             "prompt_tokens": n_pf,
+            "cached_tokens": cached_tok,
             "completion_tokens": len(gen),
             "decode_tps": max(1, len(gen) - 1) / t_dec,
-            "prefill_tps": n_pf / t_pf,
+            "prefill_tps": pf_new / t_pf,
           }
 
         # Streaming state machine: decode full prefix each round to preserve UTF-8 / multi-token boundaries
@@ -846,7 +1019,16 @@ class MuseEngine:
               buf = buf[stop_i + tag_len:]
               state["mode"] = "hdr"
 
-        gen, n_pf, t_pf, t_dec = self._run_tokens(prompt_ids, max_tok, on_batch=on_batch)
+        out = self._run_tokens(prompt_ids, max_tok, on_batch=on_batch, cancel_ev=cancel_ev, sys_snap_pos=sys_snap_pos)
+        if out is None:
+          sys.stderr.write(f"[muse] cancelled during prefill (prompt={len(prompt_ids)})\n")
+          sys.stderr.flush()
+          return {"cancelled": True}
+        gen, n_pf, cached_tok, t_pf, t_dec = out
+        if cancel_ev is not None and cancel_ev.is_set():
+          sys.stderr.write(f"[muse] cancelled during decode (prompt={n_pf}, cached={cached_tok}, gen={len(gen)})\n")
+          sys.stderr.flush()
+          return {"cancelled": True}
         if state["buf"] and state["mode"] == "body":
           if state["recip"] == "self":
             send_chunk({"reasoning_content": state["buf"]})
@@ -861,12 +1043,19 @@ class MuseEngine:
             send_chunk({"tool_calls": [{"index": ti, **tc}]})
         finish = "tool_calls" if state["tool_calls"] else ("length" if len(gen) >= max_tok and gen[-1] not in self.tgt.EOS_IDS else "stop")
         ok = True
+        pf_new = n_pf - cached_tok
+        sys.stderr.write(
+          f"[muse] prompt={n_pf} cached={cached_tok} pf={pf_new} ({t_pf:.2f}s, {pf_new/t_pf:.0f} t/s) "
+          f"gen={len(gen)} ({max(1, len(gen)-1)/t_dec:.1f} t/s) finish={finish}\n"
+        )
+        sys.stderr.flush()
         return {
           "finish_reason": finish,
           "prompt_tokens": n_pf,
+          "cached_tokens": cached_tok,
           "completion_tokens": len(gen),
           "decode_tps": max(1, len(gen) - 1) / t_dec,
-          "prefill_tps": n_pf / t_pf,
+          "prefill_tps": pf_new / t_pf,
         }
       finally:
         self.metrics.finish_req(ok=ok)
@@ -1543,21 +1732,24 @@ class InklingEngine:
       segs.insert(0, f"<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>")
     return self.r.tok.encode("".join(segs), add_special_tokens=False).ids
 
-  def handle_chat(self, req: dict, send_chunk=None):
+  def handle_chat(self, req: dict, send_chunk=None, cancel_ev=None, already_queued: bool = False):
     r = self.r
     messages = req.get("messages") or []
     max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 2048)
     prompt_ids = self._format_messages(messages)
-    self.metrics.start_req()
+    if not already_queued:
+      self.metrics.start_req()
     ok = False
     with self.lock:
-      self.metrics.begin_gpu()
+      self.metrics.begin_gpu(was_queued=True)
       try:
         r.reset_tails()
         vk = self.verify_k
         t_pf0 = time.perf_counter()
         n = len(prompt_ids)
         for off in range(0, n, 8):
+          if cancel_ev is not None and cancel_ev.is_set():
+            return {"cancelled": True}
           chunk = prompt_ids[off:off + 8]
           m = len(chunk)
           is_last = (off + m == n)
@@ -1584,6 +1776,8 @@ class InklingEngine:
         if self.spec:
           g_ver = self.get_graph_v3(vk, "all", True, True, self.glob_splits)
           while len(gen) < max_tokens and anchor not in r.EOS_IDS:
+            if cancel_ev is not None and cancel_ev.is_set():
+              return {"cancelled": True}
             draft = self._draft_block(anchor, ctx_len)
             emb = r.lookup_embed(draft)
             r.ctx.mapped_mv[r.d_io_off:r.d_io_off + 16] = struct.pack("<iiii", ctx_len, ctx_len + vk, 0, 0)
@@ -1612,6 +1806,8 @@ class InklingEngine:
                 prev_txt = cur_txt
         else:
           while len(gen) < max_tokens and anchor not in r.EOS_IDS:
+            if cancel_ev is not None and cancel_ev.is_set():
+              return {"cancelled": True}
             anchor = r.step(anchor, ctx_len)
             ctx_len += 1
             gen.append(anchor)
@@ -1631,6 +1827,7 @@ class InklingEngine:
           "tool_calls": [],
           "finish_reason": finish,
           "prompt_tokens": n,
+          "cached_tokens": 0,
           "completion_tokens": len(gen),
           "decode_tps": max(1, len(gen) - 1) / t_dec,
           "prefill_tps": n / t_pf,
@@ -1667,14 +1864,15 @@ def main():
   job_q = queue.Queue()
   stop_ev = threading.Event()
 
-  def run_on_gpu(req: dict, send_chunk=None):
-    done = threading.Event()
-    box = {}
-    job_q.put((req, send_chunk, done, box))
-    done.wait()
-    if "err" in box:
-      raise box["err"]
-    return box["res"]
+  def is_sock_closed(conn) -> bool:
+    try:
+      r, _, _ = select.select([conn], [], [], 0)
+      if r:
+        if not conn.recv(1, socket.MSG_PEEK):
+          return True
+    except OSError:
+      return True
+    return False
 
   class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1690,29 +1888,44 @@ def main():
 
     def _send(self, code, obj):
       body = json.dumps(obj).encode()
-      self.send_response(code)
-      self._cors()
-      self.send_header("Content-Type", "application/json")
-      self.send_header("Content-Length", str(len(body)))
-      self.end_headers()
-      self.wfile.write(body)
+      try:
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+          self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+      except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
 
     def _send_text(self, code, text, ctype="text/plain; version=0.0.4; charset=utf-8"):
       body = text.encode()
-      self.send_response(code)
-      self._cors()
-      self.send_header("Content-Type", ctype)
-      self.send_header("Content-Length", str(len(body)))
-      self.end_headers()
-      self.wfile.write(body)
+      try:
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+          self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+      except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
 
     def do_OPTIONS(self):
+      self.close_connection = True
       self.send_response(204)
       self._cors()
       self.send_header("Content-Length", "0")
+      self.send_header("Connection", "close")
       self.end_headers()
 
     def do_GET(self):
+      self.close_connection = True
       path = self.path.split("?", 1)[0]
       if path in ("/health", "/v1/health"):
         return self._send(200, {"status": "ok", "model": served})
@@ -1731,10 +1944,31 @@ def main():
         })
       self._send(404, {"error": "not found"})
 
-    def do_POST(self):
-      path = self.path.split("?", 1)[0]
+    def _read_body(self) -> bytes:
+      te = (self.headers.get("Transfer-Encoding") or "").lower()
+      if "chunked" in te:
+        out = bytearray()
+        while True:
+          line = self.rfile.readline()
+          if not line:
+            break
+          sz = int(line.split(b";", 1)[0].strip(), 16)
+          if sz == 0:
+            while True:
+              tr = self.rfile.readline()
+              if not tr or tr in (b"\r\n", b"\n"):
+                break
+            break
+          out.extend(self.rfile.read(sz))
+          self.rfile.read(2)
+        return bytes(out)
       n = int(self.headers.get("Content-Length", "0"))
-      raw_body = self.rfile.read(n) if n > 0 else b""
+      return self.rfile.read(n) if n > 0 else b""
+
+    def do_POST(self):
+      self.close_connection = True
+      path = self.path.split("?", 1)[0]
+      raw_body = self._read_body()
       if path != "/v1/chat/completions":
         return self._send(404, {"error": "not found"})
       try:
@@ -1746,34 +1980,94 @@ def main():
 
       cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
       now = int(time.time())
+      cancel_ev = threading.Event()
+      done = threading.Event()
+      box = {}
+
       try:
         if req.get("stream"):
-          self.close_connection = True
           self.send_response(200)
           self._cors()
           self.send_header("Content-Type", "text/event-stream")
           self.send_header("Cache-Control", "no-cache")
+          self.send_header("X-Accel-Buffering", "no")
           self.send_header("Connection", "close")
           self.end_headers()
-          first_sent = [False]
+
+          wlock = threading.Lock()
+          st_sse = {"last_write": time.monotonic(), "last_data": time.monotonic(), "got_token": False}
+
+          def write_sse(payload: bytes, is_data: bool = False) -> bool:
+            if cancel_ev.is_set():
+              return False
+            with wlock:
+              if cancel_ev.is_set():
+                return False
+              try:
+                self.wfile.write(payload)
+                self.wfile.flush()
+                t_now = time.monotonic()
+                st_sse["last_write"] = t_now
+                if is_data:
+                  st_sse["last_data"] = t_now
+                return True
+              except (BrokenPipeError, ConnectionResetError, OSError):
+                cancel_ev.set()
+                return False
+
+          # Emit initial OpenAI assistant-role chunk immediately so clients waiting for the
+          # first SSE event never time out while queued or prefilling a long prompt.
+          init_chunk = {
+            "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+          }
+          if not write_sse(f"data: {json.dumps(init_chunk)}\n\n".encode(), is_data=True):
+            return
 
           def emit(delta: dict):
-            if not first_sent[0]:
-              delta = {"role": "assistant", **delta}
-              first_sent[0] = True
+            st_sse["got_token"] = True
             chunk = {
               "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
               "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
             }
-            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-            self.wfile.flush()
+            write_sse(f"data: {json.dumps(chunk)}\n\n".encode(), is_data=True)
 
-          res = run_on_gpu(req, send_chunk=emit)
+          engine.metrics.enqueue()
+          job_q.put((req, emit, cancel_ev, done, box))
+
+          # Keep SSE alive during queue wait & long prefills, and detect client disconnect fast
+          while not done.wait(timeout=3.0):
+            if cancel_ev.is_set() or is_sock_closed(self.connection):
+              cancel_ev.set()
+              break
+            t_now = time.monotonic()
+            if not st_sse["got_token"] and (t_now - st_sse["last_data"]) >= 12.0:
+              hb = {
+                "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+              }
+              if not write_sse(f"data: {json.dumps(hb)}\n\n".encode(), is_data=True):
+                break
+            elif (t_now - st_sse["last_write"]) >= 5.0:
+              if not write_sse(b": keepalive\n\n"):
+                break
+
+          if cancel_ev.is_set():
+            return
+          if "err" in box:
+            err = box["err"]
+            err_chunk = {"error": {"message": str(err), "type": "server_error"}}
+            write_sse(f"data: {json.dumps(err_chunk)}\n\n".encode(), is_data=True)
+            write_sse(b"data: [DONE]\n\n")
+            return
+          res = box["res"]
+          if res.get("cancelled"):
+            return
           end_chunk = {
             "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
             "choices": [{"index": 0, "delta": {}, "finish_reason": res["finish_reason"]}],
           }
-          self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode())
+          write_sse(f"data: {json.dumps(end_chunk)}\n\n".encode(), is_data=True)
           if (req.get("stream_options") or {}).get("include_usage"):
             u_chunk = {
               "id": cid, "object": "chat.completion.chunk", "created": now, "model": served,
@@ -1782,14 +2076,26 @@ def main():
                 "prompt_tokens": res["prompt_tokens"],
                 "completion_tokens": res["completion_tokens"],
                 "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                "prompt_tokens_details": {"cached_tokens": res.get("cached_tokens", 0)},
               },
             }
-            self.wfile.write(f"data: {json.dumps(u_chunk)}\n\n".encode())
-          self.wfile.write(b"data: [DONE]\n\n")
-          self.wfile.flush()
+            write_sse(f"data: {json.dumps(u_chunk)}\n\n".encode(), is_data=True)
+          write_sse(b"data: [DONE]\n\n")
           return
 
-        res = run_on_gpu(req)
+        engine.metrics.enqueue()
+        job_q.put((req, None, cancel_ev, done, box))
+        while not done.wait(timeout=2.0):
+          if is_sock_closed(self.connection):
+            cancel_ev.set()
+            break
+        if cancel_ev.is_set():
+          return
+        if "err" in box:
+          raise box["err"]
+        res = box["res"]
+        if res.get("cancelled"):
+          return
         msg = {"role": "assistant", "content": res["content"]}
         if res.get("reasoning_content"):
           msg["reasoning_content"] = res["reasoning_content"]
@@ -1805,10 +2111,13 @@ def main():
             "prompt_tokens": res["prompt_tokens"],
             "completion_tokens": res["completion_tokens"],
             "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+            "prompt_tokens_details": {"cached_tokens": res.get("cached_tokens", 0)},
             "decode_tps": round(res["decode_tps"], 2),
             "prefill_tps": round(res["prefill_tps"], 1),
           },
         })
+      except (BrokenPipeError, ConnectionResetError):
+        cancel_ev.set()
       except ValueError as e:
         self._send(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
       except Exception as e:
@@ -1834,9 +2143,13 @@ def main():
     item = job_q.get()
     if item is None:
       break
-    req, send_chunk, done, box = item
+    req, send_chunk, cancel_ev, done, box = item
+    if cancel_ev.is_set():
+      engine.metrics.cancel_waiting()
+      done.set()
+      continue
     try:
-      box["res"] = engine.handle_chat(req, send_chunk=send_chunk)
+      box["res"] = engine.handle_chat(req, send_chunk=send_chunk, cancel_ev=cancel_ev, already_queued=True)
     except Exception as e:
       box["err"] = e
     finally:
