@@ -36,6 +36,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 CUBINS = ROOT / "cubins"
 os.environ.setdefault("DEV", "USB+NV")
+# Keep tgcu ctrl (32 MiB) + code (24 MiB) + mapped (4 MiB) inside the post-FLR 256 MiB BAR1 window
+# (< 0x810000000 on Blackwell USB4 where FLR resets Resizable BAR1 back to 256 MiB).
+os.environ.setdefault("TGCU_CODE_MIB", "24")
+os.environ.setdefault("TGCU_MAPPED_MIB", "4")
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
