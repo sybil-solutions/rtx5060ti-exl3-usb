@@ -46,7 +46,8 @@ extern "C" __global__ void inkling_expand_embed_f32(
 }
 
 // 2. Loop restart at core_start=6 on pass > 0 (max_blocks=4, loop_entry_block=1, loop_num_blocks=2):
-//    stack[5] = stack[2], stack[6] = stack[0], stack[0] = stack[1]
+//    stack[1]=B0 (embed_norm), stack[2]=B1 (H_after_L5 = prelude), stack[3]=B2 (H_after_L11), stack[0]=cur (H_after_L17)
+//    -> bank[0] = stack[5] = stack[3] (B2), bank_last = stack[6] = stack[0] (H_after_L17), cur = stack[0] = stack[2] (B1)
 extern "C" __global__ void inkling_loop_restart_f32(
     float* __restrict__ stack, int H, int slots)
 {
@@ -54,11 +55,11 @@ extern "C" __global__ void inkling_loop_restart_f32(
   float* st = stack + (size_t)m * slots * H;
   for (int i = threadIdx.x; i < H; i += blockDim.x) {
     float s0 = st[0 * H + i];
-    float s1 = st[1 * H + i];
     float s2 = st[2 * H + i];
-    st[5 * H + i] = s2;
+    float s3 = st[3 * H + i];
+    st[5 * H + i] = s3;
     st[6 * H + i] = s0;
-    st[0 * H + i] = s1;
+    st[0 * H + i] = s2;
   }
 }
 

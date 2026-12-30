@@ -14,4 +14,9 @@ pip install -e ./tinygrad
 python3 patch_tg_b5060.py ./tinygrad
 python3 patch_ip_b5060.py ./tinygrad
 
+if [ "$(uname -s)" = "Darwin" ] && command -v clang++ >/dev/null 2>&1; then
+  clang++ -O3 -mcpu=native -std=c++17 -shared -fPIC -o host/libqwen4_host.dylib host/qwen4_host.cpp
+  clang++ -O3 -mcpu=native -std=c++17 -shared -fPIC -o host/libinkling2_host.dylib host/inkling2_host.cpp
+fi
+
 echo "Setup complete. Activate with: source .venv/bin/activate && DEV=USB+NV PYTHONPATH=./tinygrad:. python3 serve_5060ti.py ..."

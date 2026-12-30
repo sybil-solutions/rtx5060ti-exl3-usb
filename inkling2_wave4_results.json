@@ -1,0 +1,107 @@
+{
+  "model": "turboderp/Inkling-2-Mini-exl3@91947fcbe5fc5a5486ca85f23979d39808a4d58f",
+  "gpu": "RTX 5060 Ti 16GB (GB206 sm_120, 36 SMs) via Chestnut ASM2464 USB4 (Mac mini M4)",
+  "max_ctx": 262144,
+  "kv_mode": "q4",
+  "comp_a": 0.65,
+  "adaptive_verify_k": "2..6 (capped <=5 for pos>=16K)",
+  "vram_gib": {
+    "target_weights": 10.898,
+    "mtp_weights": 0.311,
+    "swa_42_layers": 0.164,
+    "target_262k_kv": 2.25,
+    "mtp_262k_kv": 0.188,
+    "draft_head_1bit_i4": 0.296,
+    "total_resident": 14.106
+  },
+  "base_m1": {
+    "Code": {
+      "tps": 66.26,
+      "gen_toks": 128
+    },
+    "Math": {
+      "tps": 66.15,
+      "gen_toks": 128
+    },
+    "Prose": {
+      "tps": 66.19,
+      "gen_toks": 128
+    }
+  },
+  "adaptive_spec": {
+    "Tools": {
+      "tps": 149.06,
+      "avg_accept": 4.0,
+      "ver_ms": 22.16,
+      "cmd_ms": 4.33,
+      "gen_toks": 92
+    },
+    "Reasoning": {
+      "tps": 145.18,
+      "avg_accept": 3.8,
+      "ver_ms": 21.48,
+      "cmd_ms": 4.3,
+      "gen_toks": 76
+    },
+    "Code": {
+      "tps": 120.11,
+      "avg_accept": 3.02,
+      "ver_ms": 20.83,
+      "cmd_ms": 4.27,
+      "gen_toks": 384
+    },
+    "Math": {
+      "tps": 101.33,
+      "avg_accept": 2.49,
+      "ver_ms": 20.26,
+      "cmd_ms": 4.28,
+      "gen_toks": 384
+    },
+    "Prose": {
+      "tps": 80.75,
+      "avg_accept": 1.82,
+      "ver_ms": 18.6,
+      "cmd_ms": 3.98,
+      "gen_toks": 384
+    },
+    "Lighthouse": {
+      "tps": 71.01,
+      "avg_accept": 1.57,
+      "ver_ms": 18.12,
+      "cmd_ms": 3.91,
+      "gen_toks": 1024
+    }
+  },
+  "prefill_m128": {
+    "pf_1024": {
+      "tokens": 1024,
+      "sec": 0.753,
+      "tps": 1359.0
+    },
+    "pf_4096": {
+      "tokens": 4096,
+      "sec": 2.999,
+      "tps": 1365.7
+    },
+    "pf_16384": {
+      "tokens": 16384,
+      "sec": 12.565,
+      "tps": 1303.9
+    }
+  },
+  "live_262k_niah": {
+    "prompt_tokens": 261600,
+    "needle_pos": 78462,
+    "needle_distance": 183138,
+    "pass": true,
+    "prefill_sec": 431.62,
+    "prefill_tps": 606.1,
+    "spec_decode_tps": 80.92,
+    "avg_accept": 2.93,
+    "ver_ms": 30.12,
+    "cmd_ms": 6.03,
+    "base_m1_tps": 41.86,
+    "gen_toks": 200,
+    "output_snippet": "<|message_model|><|content_thinking|>The user asks: According to ARCHIVE RECORD #99412, what exact hydrothermal vent salinity did autonomous glider G-77 measure at station Vega-9? State exact number and then write concise 120-word technical summary of monitoring protocol.\n\nNeed answer based on archive. The record says: \"During the 2026 Faroe Trench survey, autonomous glider G-77 measured an exact "
+  }
+}
