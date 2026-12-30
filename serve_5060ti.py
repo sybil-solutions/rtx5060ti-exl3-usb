@@ -2577,6 +2577,24 @@ def main():
       self.close_connection = True
       path = self.path.split("?", 1)[0]
       raw_body = self._read_body()
+      if path in ("/tokenize", "/v1/tokenize", "/v1/token/encode"):
+        try:
+          req = json.loads(raw_body.decode()) if raw_body else {}
+        except Exception as e:
+          return self._send(400, {"error": {"message": f"Invalid JSON: {e}", "type": "invalid_request_error"}})
+        text = req.get("text")
+        if text is None:
+          text = req.get("prompt")
+        if text is None:
+          text = req.get("content", "")
+        if not isinstance(text, str):
+          return self._send(400, {"error": {"message": "text/prompt/content must be a string", "type": "invalid_request_error"}})
+        tok = getattr(engine, "tok", None) or getattr(getattr(engine, "r", None), "tok", None) or getattr(getattr(engine, "tgt", None), "tok", None)
+        if tok is None:
+          return self._send(500, {"error": {"message": "tokenizer unavailable", "type": "server_error"}})
+        enc = tok.encode(text, add_special_tokens=False)
+        ids = enc.ids if hasattr(enc, "ids") else list(enc)
+        return self._send(200, {"tokens": ids, "count": len(ids), "length": len(ids)})
       if path != "/v1/chat/completions":
         return self._send(404, {"error": "not found"})
       try:
