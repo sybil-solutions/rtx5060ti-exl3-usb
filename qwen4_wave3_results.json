@@ -1,0 +1,69 @@
+{
+  "model": "turboderp/Qwen4-35B-A3B-exl3@3.17bpw_h4_ng8",
+  "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "kv_mode": "q4",
+  "max_ctx": 204800,
+  "decode": {
+    "Fib-Code": {
+      "base_tps": 83.44,
+      "df2_warm_tps": 255.09,
+      "ms_per_round": 21.65,
+      "accept_len": 5.609,
+      "exact_match": true,
+      "tokens": 128
+    },
+    "Fib-Think": {
+      "base_tps": 83.22,
+      "df2_warm_tps": 189.27,
+      "ms_per_round": 21.64,
+      "accept_len": 4.129,
+      "exact_match": true,
+      "tokens": 128
+    },
+    "Math-Think": {
+      "base_tps": 83.9,
+      "df2_warm_tps": 203.36,
+      "ms_per_round": 21.53,
+      "accept_len": 4.621,
+      "exact_match": true,
+      "tokens": 128
+    },
+    "Math-GSM": {
+      "base_tps": 83.61,
+      "df2_warm_tps": 143.39,
+      "ms_per_round": 21.6,
+      "accept_len": 3.098,
+      "exact_match": true,
+      "tokens": 128
+    },
+    "Prose-Think": {
+      "base_tps": 83.64,
+      "df2_warm_tps": 161.89,
+      "ms_per_round": 21.2,
+      "accept_len": 3.459,
+      "exact_match": true,
+      "tokens": 128
+    },
+    "Prose-Fast": {
+      "base_tps": 83.02,
+      "df2_warm_tps": 106.47,
+      "ms_per_round": 20.57,
+      "accept_len": 2.19,
+      "exact_match": true,
+      "tokens": 128
+    }
+  },
+  "prefill": {
+    "1024": 1957.0,
+    "4096": 1801.5,
+    "16384": 1705.3
+  },
+  "niah_200k": {
+    "pass": true,
+    "answer": "EMERALD-FALCON-9472",
+    "prefill_200k_tps": 1652.0,
+    "decode_200k_tps": 206.9,
+    "decode_200k_ms_rnd": 25.58,
+    "decode_200k_al": 5.5
+  }
+}

@@ -42,6 +42,9 @@ os.environ.setdefault("DEV", "USB+NV")
 # (< 0x810000000 on Blackwell USB4 where FLR resets Resizable BAR1 back to 256 MiB).
 os.environ.setdefault("TGCU_CODE_MIB", "24")
 os.environ.setdefault("TGCU_MAPPED_MIB", "4")
+os.environ.setdefault("TGCU_POKE1", "15")
+os.environ.setdefault("TGCU_TS_G", "64")
+os.environ.setdefault("TGCU_TS_C", "64")
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
@@ -310,6 +313,156 @@ def parse_muse_output(raw: str):
         content_parts.append(body)
   content = "\n".join(content_parts) if content_parts else ("" if not tool_calls else None)
   reasoning = "\n".join(reasoning_parts) if reasoning_parts else None
+  return content, reasoning, tool_calls
+
+
+# ---------------------------------------------------------------------------
+# Qwen4-35B-A3B official chat template, <think> reasoning & <tool_call> parser
+# ---------------------------------------------------------------------------
+_QW4_TC_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)\s*</function>\s*</tool_call>", re.S)
+_QW4_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def _qw4_render_content(content) -> str:
+  if content is None:
+    return ""
+  if isinstance(content, str):
+    return content
+  if isinstance(content, list):
+    out = []
+    for part in content:
+      if isinstance(part, str):
+        out.append(part)
+      elif isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text"):
+        out.append(part.get("text") or "")
+    return "".join(out)
+  return json.dumps(content)
+
+
+def _qw4_render_tools(tools) -> str:
+  lines = [
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+  ]
+  for tool in tools:
+    if isinstance(tool, dict) and tool.get("type") == "function" and "function" in tool:
+      spec = tool
+    elif isinstance(tool, dict) and "function" in tool:
+      spec = {"type": "function", "function": tool["function"]}
+    else:
+      spec = {"type": "function", "function": tool}
+    lines.append(json.dumps(spec) + "\n")
+  lines.append(
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+    "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+  )
+  return "".join(lines)
+
+
+def _qw4_render_tool_calls(tool_calls) -> str:
+  parts = []
+  for tc in tool_calls:
+    fn = tc.get("function", tc) if isinstance(tc, dict) else {}
+    name = fn.get("name", "")
+    args = fn.get("arguments")
+    if isinstance(args, str):
+      try:
+        args = json.loads(args)
+      except Exception:
+        args = {}
+    parts.append(f"<tool_call>\n<function={name}>\n")
+    if isinstance(args, dict):
+      for k, v in args.items():
+        vs = v if isinstance(v, str) else json.dumps(v)
+        parts.append(f"<parameter={k}>\n{vs}\n</parameter>\n")
+    parts.append("</function>\n</tool_call>")
+  return "".join(parts)
+
+
+def format_qwen4_prompt(messages: list, tools=None, reasoning_effort=None, enable_thinking=None) -> tuple[str, bool]:
+  """Format OpenAI messages into the exact Qwen4 chat template. Returns (prompt_str, started_in_think)."""
+  eff = (reasoning_effort or "").lower() if isinstance(reasoning_effort, str) else None
+  if eff == "medium":
+    eff = "high"
+  elif eff == "none":
+    eff = "off"
+  if enable_thinking is False:
+    eff = "off"
+  elif eff not in ("xhigh", "high", "low", "off"):
+    eff = "high"
+
+  sys_hdr = f"<|im_start|>system\nReasoning effort is set to {eff}."
+  if tools:
+    sys_hdr += "\n\n" + _qw4_render_tools(tools)
+  sys_hdr += "<|im_end|>\n"
+  out = [sys_hdr]
+
+  for m in messages:
+    role = m.get("role", "user")
+    if role == "developer":
+      role = "system"
+    if role in ("system", "user"):
+      out.append(f"<|im_start|>{role}\n{_qw4_render_content(m.get('content'))}<|im_end|>\n")
+    elif role == "tool":
+      out.append(f"<|im_start|>tool\n{_qw4_render_content(m.get('content'))}\n<|im_end|>\n")
+    elif role == "assistant":
+      reasoning = (m.get("reasoning_content") or m.get("reasoning") or "").strip()
+      body = _qw4_render_content(m.get("content")).strip()
+      tcs = _qw4_render_tool_calls(m.get("tool_calls") or []) if m.get("tool_calls") else ""
+      if eff == "off" and not reasoning:
+        out.append(f"<|im_start|>assistant\n<think></think>{body}{tcs}<|im_end|>\n")
+      else:
+        out.append(f"<|im_start|>assistant\n<think>{reasoning}</think>{body}{tcs}<|im_end|>\n")
+
+  if eff == "off":
+    out.append("<|im_start|>assistant\n<think></think>")
+    return "".join(out), False
+  out.append("<|im_start|>assistant\n<think>")
+  return "".join(out), True
+
+
+def _qw4_parse_tool_calls(text: str) -> tuple[str, list]:
+  calls = []
+  def _sub(m):
+    fname = m.group(1).strip()
+    args = {}
+    for pm in _QW4_PARAM_RE.finditer(m.group(2)):
+      k, raw_v = pm.group(1).strip(), pm.group(2)
+      v = raw_v
+      if raw_v in ("true", "false", "null") or (raw_v and raw_v[0] in "{["):
+        try:
+          v = json.loads(raw_v)
+        except Exception:
+          v = raw_v
+      args[k] = v
+    calls.append({
+      "id": f"call_{uuid.uuid4().hex[:12]}",
+      "type": "function",
+      "function": {"name": fname, "arguments": json.dumps(args)},
+    })
+    return ""
+  clean = _QW4_TC_RE.sub(_sub, text).strip()
+  return clean, calls
+
+
+def parse_qwen4_output(raw: str, started_in_think: bool = True):
+  """Split Qwen4 raw output into (content, reasoning_content, tool_calls)."""
+  s = raw.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+  reasoning = None
+  body = s
+  if started_in_think:
+    if "</think>" in s:
+      r_part, body = s.split("</think>", 1)
+      reasoning = r_part.strip() or None
+    else:
+      return "", (s.strip() or None), []
+  elif "<think>" in s and "</think>" in s:
+    pre, rest = s.split("<think>", 1)
+    r_part, post = rest.split("</think>", 1)
+    reasoning = r_part.strip() or None
+    body = (pre + post)
+  clean_body, tool_calls = _qw4_parse_tool_calls(body)
+  content = clean_body if (clean_body or not tool_calls) else None
   return content, reasoning, tool_calls
 
 
@@ -1836,9 +1989,462 @@ class InklingEngine:
         self.metrics.finish_req(ok=ok)
 
 
+class Qwen4Engine:
+  """100%-Resident Qwen4-35B-A3B (EXL3 3.17bpw) + DFlash-2 (BLK=8) + ARM64 NEON Engram + 200K Sparse QSA."""
+
+  def __init__(self, model_dir: Path, draft_dir: Path | None, kv_mode: str, max_ctx: int, served_name: str, spec: bool = True):
+    import numpy as np
+    import run_qwen4 as rq
+
+    self.np = np
+    self.served_name = served_name
+    self.max_ctx = max_ctx
+    self.spec = spec and (draft_dir is not None and (Path(draft_dir) / "model.safetensors").exists())
+    self.lock = threading.Lock()
+    self.metrics = Metrics()
+
+    r = rq.Qwen4Runner(
+      model_dir=model_dir,
+      dflash_dir=draft_dir if self.spec else None,
+      kv_mode=kv_mode,
+      max_ctx=max_ctx,
+      ngram_cache_mb=2048,
+      prefill_chunk=128,
+    )
+    self.r = r
+
+    # Bit-exact 2-slot GPU-to-GPU VRAM prefix cache (snap_last + snap_sys, aligned to 4-token QSA blocks!):
+    # Snapshots PLE+30xGDN recurrent state (63.1 MiB) + 10x QSA recent/idx_ring (7.5 MiB) + 5x DF2 SWA (5.0 MiB) = 75.6 MiB/slot!
+    self._df2_ring_bytes = rq.align256(r.DF2_SWA * r.DF2_KVH * r.DF2_HD * 2) if r.has_df2 else 0
+    self._snap_bytes = (
+      r.state_zero_bytes
+      + 10 * (2 * r.qsa_rc_bytes + r.qsa_ir_bytes)
+      + (5 * 2 * self._df2_ring_bytes if r.has_df2 else 0)
+    )
+    def _alloc_snap():
+      return {
+        "buf": r.ctx.malloc(self._snap_bytes),
+        "ids": [],
+        "hist": (248044, 248044),
+      }
+    self.snap_last = _alloc_snap()
+    self.snap_sys = _alloc_snap()
+    self.global_ids = []
+
+    # Pre-instantiate hot CUDA graphs before opening HTTP port
+    r._get_graph("m1")
+    r._get_graph(("pf", 128, False, False))
+    r._get_graph(("pf", 128, self.spec, False))
+    r._get_graph(("pf", 16, self.spec, False))
+    if self.spec:
+      r._get_graph("verify8")
+      r._get_graph("commit_draft")
+
+    w = self.handle_chat({"messages": [{"role": "user", "content": "Say OK."}], "enable_thinking": False, "max_tokens": 16})
+    print(f"[Qwen4-35B] Warmup OK: {w['content']!r} ({w['decode_tps']:.1f} tok/s) | snap={2*self._snap_bytes/1048576:.1f} MiB", flush=True)
+    self.metrics = Metrics()
+    self.snap_last["ids"] = []
+    self.snap_sys["ids"] = []
+    self.global_ids = []
+
+  def _snap_pairs(self, slot: dict, saving: bool) -> list:
+    r = self.r
+    buf = slot["buf"]
+    pairs = []
+    off = 0
+    def add(vram_va: int, nbytes: int):
+      nonlocal off
+      if saving:
+        pairs.append((buf + off, vram_va, nbytes))
+      else:
+        pairs.append((vram_va, buf + off, nbytes))
+      off += nbytes
+
+    add(r.d_kv_state, r.state_zero_bytes)
+    for q in range(10):
+      kv = r.qsa_kv[q]
+      add(kv["kr"], r.qsa_rc_bytes)
+      add(kv["vr"], r.qsa_rc_bytes)
+      add(kv["ir"], r.qsa_ir_bytes)
+    if r.has_df2:
+      for l in range(r.DF2_NL):
+        dl = r.df2["layers"][l]
+        add(dl["k_ring"], self._df2_ring_bytes)
+        add(dl["v_ring"], self._df2_ring_bytes)
+    return pairs
+
+  def _save_snap(self, slot: dict, ids: list):
+    assert len(ids) % 4 == 0
+    _d2d_batch(self.r.ctx, self._snap_pairs(slot, saving=True))
+    slot["ids"] = list(ids)
+    slot["hist"] = self.r.host.get_hist(0)
+
+  def _restore_snap(self, slot: dict):
+    _d2d_batch(self.r.ctx, self._snap_pairs(slot, saving=False))
+    h0, h1 = slot["hist"]
+    self.r.host.set_hist(0, h0, h1)
+    self.r.pos = len(slot["ids"])
+    self.r.df2_ctx_len = self.r.pos
+
+  def _prefill_cached(self, prompt_ids: list, cancel_ev=None, sys_snap_pos=None):
+    """Bit-exact prefix-cached chunked prefill (M=128/64/16/1) with cancellation & 4-tok-aligned snapshots."""
+    r, np = self.r, self.np
+    n = len(prompt_ids)
+    t_pf0 = time.perf_counter()
+
+    best_snap = None
+    best_len = 0
+    for snap in (self.snap_last, self.snap_sys):
+      s_ids = snap["ids"]
+      L = len(s_ids)
+      # Must leave >= 1 token to compute anchor logit (L < n), and 4-tok blocks [0..L-1] intact!
+      if L <= best_len or L >= n:
+        continue
+      if len(self.global_ids) >= L and self.global_ids[:L] == s_ids and prompt_ids[:L] == s_ids:
+        best_snap = snap
+        best_len = L
+
+    if best_snap is not None:
+      self._restore_snap(best_snap)
+      pos = best_len
+      self.global_ids = self.global_ids[:pos]
+    else:
+      r.reset_state()
+      pos = 0
+      self.global_ids = []
+
+    computed_pf = n - pos
+    arr = np.asarray(prompt_ids, dtype=np.int32)
+    C = r.prefill_chunk
+    df2_start = max(0, n - r.DF2_SWA)
+
+    # Align snapshot targets strictly to multiples of 4 (immutable 4-token QSA blocks!)
+    sys_target = ((sys_snap_pos // 4) * 4) if (sys_snap_pos is not None and sys_snap_pos >= 64) else None
+    need_sys_snap = (
+      sys_target is not None
+      and pos < sys_target < n
+      and not (len(self.snap_sys["ids"]) == sys_target and self.snap_sys["ids"] == prompt_ids[:sys_target]
+               and len(self.global_ids) >= sys_target and self.global_ids[:sys_target] == self.snap_sys["ids"])
+    )
+    last_target = ((n - 1) // 4) * 4  # strictly < n and multiple of 4!
+    need_last_snap = (last_target >= 16 and last_target > pos)
+
+    while pos < n:
+      if cancel_ev is not None and cancel_ev.is_set():
+        return None
+      # Cap chunk so we land cleanly on sys_target or last_target when needed
+      next_stop = n
+      if need_sys_snap and pos < sys_target < next_stop:
+        next_stop = sys_target
+      if need_last_snap and pos < last_target < next_stop:
+        next_stop = last_target
+      rem = next_stop - pos
+      if rem >= C:
+        m = C
+      elif rem >= 64 and C > 64:
+        m = 64
+      elif rem >= 16:
+        m = 16
+      else:
+        m = 1
+      is_last = (pos + m == n)
+      do_df2 = self.spec and (
+        (pos + m > df2_start)
+        or (need_sys_snap and pos < sys_target and pos + m > sys_target - r.DF2_SWA)
+        or (need_last_snap and pos < last_target and pos + m > last_target - r.DF2_SWA)
+      )
+      sub = arr[pos:pos + m]
+      if m == 1 and is_last:
+        g = r._get_graph("m1")
+      else:
+        g = r._get_graph(("pf", m, do_df2, is_last))
+
+      if m <= 32:
+        r.host.prepare_step(0, sub, m, r._h_ep[:m], r._h_ep[m:2 * m])
+        r._launch_chained_sync(
+          [(r.s["emb_ple"], 2 * m * r.H * 2), (r.d_state, 16)],
+          [memoryview(r._h_ep[:2 * m]).cast("B"), struct.pack("<iiii", pos, pos, m, 0)],
+          g,
+        )
+      else:
+        r._upload_emb_ple(sub, m)
+        r._set_state(pos, df2_ctx_pos=pos, n_acc=m)
+        r.ctx.graph_launch(g)
+        r.ctx.synchronize()
+
+      self.global_ids.extend(prompt_ids[pos:pos + m])
+      pos += m
+      r.pos = pos
+      if do_df2:
+        r.df2_ctx_len = pos
+      if need_sys_snap and pos == sys_target:
+        self._save_snap(self.snap_sys, prompt_ids[:sys_target])
+        need_sys_snap = False
+      if need_last_snap and pos == last_target:
+        self._save_snap(self.snap_last, prompt_ids[:last_target])
+        need_last_snap = False
+
+    anchor = int(r._read_out_ids(1)[0])
+    t_pf = max(1e-6, time.perf_counter() - t_pf0)
+    return anchor, best_len, computed_pf, t_pf
+
+  def _run_tokens(self, prompt_ids: list, max_new: int, on_batch=None, cancel_ev=None, sys_snap_pos=None):
+    r, np = self.r, self.np
+    n = len(prompt_ids)
+    pf_res = self._prefill_cached(prompt_ids, cancel_ev=cancel_ev, sys_snap_pos=sys_snap_pos)
+    if pf_res is None:
+      return None
+    anchor, cached_tok, computed_pf, t_pf = pf_res
+    self.metrics.add_prefill(n, t_pf, computed_toks=computed_pf)
+
+    gen = [anchor]
+    self.metrics.add_gen(1)
+    if on_batch and anchor not in r.STOP_IDS:
+      on_batch([anchor])
+    if anchor in r.STOP_IDS or max_new <= 1:
+      return gen, n, cached_tok, t_pf, 1e-6
+
+    t_dec0 = time.perf_counter()
+    if self.spec:
+      drafts = r._df2_draft_only(anchor, commit_n_acc=0, commit_pos=r.pos)
+      g_ver = r._get_graph("verify8")
+      g_cd = r._get_graph("commit_draft")
+      blk_toks = np.empty(8, dtype=np.int32)
+      while len(gen) < max_new:
+        if cancel_ev is not None and cancel_ev.is_set():
+          break
+        blk_toks[0] = anchor
+        blk_toks[1:] = drafts
+        r.host.prepare_step(0, blk_toks, 0, r._h_ep[:8], r._h_ep[8:16])
+        old_pos = r.pos
+        r._launch_chained_sync(
+          [(r.s["emb_ple"], 16 * r.H * 2), (r.d_state, 16)],
+          [memoryview(r._h_ep[:16]).cast("B"), struct.pack("<iiii", old_pos, old_pos, 0, 0)],
+          g_ver,
+        )
+        ver_ids = r._read_out_ids(8)
+        n_acc = 1
+        hit_eos = False
+        for k in range(7):
+          if ver_ids[k] == int(drafts[k]):
+            n_acc += 1
+            if ver_ids[k] in r.STOP_IDS:
+              hit_eos = True
+              break
+          else:
+            break
+        bonus = int(ver_ids[n_acc - 1])
+        r.host.commit_slot(0, blk_toks, n_acc)
+        r.pos += n_acc
+        r.df2_ctx_len = r.pos
+        self.global_ids.extend(int(blk_toks[k]) for k in range(n_acc))
+
+        emitted = []
+        for k in range(n_acc - 1):
+          tok = int(drafts[k])
+          gen.append(tok)
+          self.metrics.add_gen(1)
+          if tok in r.STOP_IDS:
+            hit_eos = True
+            break
+          emitted.append(tok)
+          if len(gen) >= max_new:
+            break
+        if not hit_eos and len(gen) < max_new:
+          gen.append(bonus)
+          self.metrics.add_gen(1)
+          if bonus in r.STOP_IDS:
+            hit_eos = True
+          else:
+            emitted.append(bonus)
+        if on_batch and emitted:
+          on_batch(emitted)
+
+        if hit_eos or len(gen) >= max_new or (cancel_ev is not None and cancel_ev.is_set()):
+          r._set_state(r.pos, df2_ctx_pos=old_pos, n_acc=n_acc)
+          r.ctx.graph_launch(g_cd)
+          r.ctx.synchronize()
+          break
+        anchor = bonus
+        drafts = r._df2_draft_only(anchor, commit_n_acc=n_acc, commit_pos=old_pos)
+    else:
+      nxt = anchor
+      while len(gen) < max_new and nxt not in r.STOP_IDS:
+        if cancel_ev is not None and cancel_ev.is_set():
+          break
+        nxt = r.step_m1(nxt)
+        self.global_ids.append(nxt)
+        gen.append(nxt)
+        self.metrics.add_gen(1)
+        if on_batch and nxt not in r.STOP_IDS:
+          on_batch([nxt])
+
+    t_dec = max(1e-6, time.perf_counter() - t_dec0)
+    return gen, n, cached_tok, t_pf, t_dec
+
+  def handle_chat(self, req: dict, send_chunk=None, cancel_ev=None, already_queued: bool = False):
+    messages = req.get("messages") or []
+    tools = req.get("tools")
+    effort = req.get("reasoning_effort")
+    chat_kwargs = req.get("chat_template_kwargs") or {}
+    enable_thinking = req.get("enable_thinking", chat_kwargs.get("enable_thinking", None))
+    max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 4096)
+    max_tok = max(1, min(max_tok, 65536))
+
+    prompt, started_in_think = format_qwen4_prompt(messages, tools=tools, reasoning_effort=effort, enable_thinking=enable_thinking)
+    prompt_ids = self.r.tok.encode(prompt, add_special_tokens=False).ids
+    if len(prompt_ids) + 16 > self.max_ctx:
+      raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
+
+    # Find end of system prompt (last <|im_end|> before first user message) for multi-session prefix cache
+    sys_snap_pos = None
+    try:
+      u_idx = prompt.find("<|im_start|>user\n")
+      if u_idx > 0:
+        sp_ids = self.r.tok.encode(prompt[:u_idx], add_special_tokens=False).ids
+        if 64 <= len(sp_ids) < len(prompt_ids):
+          sys_snap_pos = len(sp_ids)
+    except Exception:
+      pass
+
+    if not already_queued:
+      self.metrics.start_req()
+    ok = False
+    with self.lock:
+      self.metrics.begin_gpu(was_queued=True)
+      try:
+        if send_chunk is None:
+          out = self._run_tokens(prompt_ids, max_tok, cancel_ev=cancel_ev, sys_snap_pos=sys_snap_pos)
+          if out is None:
+            return {"cancelled": True}
+          gen, n_pf, cached_tok, t_pf, t_dec = out
+          raw = self.r.tok.decode(gen, skip_special_tokens=False)
+          content, reasoning, tool_calls = parse_qwen4_output(raw, started_in_think=started_in_think)
+          finish = "tool_calls" if tool_calls else ("length" if len(gen) >= max_tok and gen[-1] not in self.r.STOP_IDS else "stop")
+          ok = True
+          pf_new = n_pf - cached_tok
+          sys.stderr.write(
+            f"[qwen4] prompt={n_pf} cached={cached_tok} pf={pf_new} ({t_pf:.2f}s, {pf_new/t_pf:.0f} t/s) "
+            f"gen={len(gen)} ({max(1, len(gen)-1)/t_dec:.1f} t/s) finish={finish}\n"
+          )
+          sys.stderr.flush()
+          return {
+            "content": content,
+            "reasoning_content": reasoning,
+            "tool_calls": tool_calls,
+            "finish_reason": finish,
+            "prompt_tokens": n_pf,
+            "cached_tokens": cached_tok,
+            "completion_tokens": len(gen),
+            "decode_tps": max(1, len(gen) - 1) / t_dec,
+            "prefill_tps": pf_new / t_pf,
+          }
+
+        # Streaming state machine: separate <think>...</think> reasoning, <tool_call>...</tool_call>, and content
+        acc_ids = []
+        st = {"pos": 0, "in_think": started_in_think, "in_tool": False, "buf": "", "tool_buf": "", "tool_calls": []}
+
+        def on_batch(new_ids):
+          acc_ids.extend(new_ids)
+          full = self.r.tok.decode(acc_ids, skip_special_tokens=False)
+          # Never emit incomplete UTF-8 or partial control tag ("<...")
+          cut = len(full)
+          if full.endswith("\ufffd"):
+            cut = full.rfind("\ufffd")
+          lt = full.rfind("<", max(st["pos"], cut - 24), cut)
+          if lt >= st["pos"] and ">" not in full[lt:cut]:
+            cut = lt
+          delta = full[st["pos"]:cut]
+          if not delta:
+            return
+          st["pos"] = cut
+          buf = st["buf"] + delta
+          st["buf"] = ""
+          while buf:
+            if st["in_think"]:
+              ti = buf.find("</think>")
+              if ti < 0:
+                send_chunk({"reasoning_content": buf})
+                buf = ""
+                break
+              if ti > 0:
+                send_chunk({"reasoning_content": buf[:ti]})
+              st["in_think"] = False
+              buf = buf[ti + len("</think>"):].lstrip("\n")
+            elif st["in_tool"]:
+              ei = buf.find("</tool_call>")
+              if ei < 0:
+                st["tool_buf"] += buf
+                buf = ""
+                break
+              st["tool_buf"] += buf[:ei + len("</tool_call>")]
+              _, calls = _qw4_parse_tool_calls(st["tool_buf"])
+              st["tool_calls"].extend(calls)
+              st["tool_buf"] = ""
+              st["in_tool"] = False
+              buf = buf[ei + len("</tool_call>"):]
+            else:
+              tci = buf.find("<tool_call>")
+              if tci < 0:
+                clean = buf.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                if clean:
+                  send_chunk({"content": clean})
+                buf = ""
+                break
+              if tci > 0:
+                clean = buf[:tci].replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                if clean:
+                  send_chunk({"content": clean})
+              st["in_tool"] = True
+              st["tool_buf"] = "<tool_call>"
+              buf = buf[tci + len("<tool_call>"):]
+
+        out = self._run_tokens(prompt_ids, max_tok, on_batch=on_batch, cancel_ev=cancel_ev, sys_snap_pos=sys_snap_pos)
+        if out is None:
+          sys.stderr.write(f"[qwen4] cancelled during prefill (prompt={len(prompt_ids)})\n")
+          sys.stderr.flush()
+          return {"cancelled": True}
+        gen, n_pf, cached_tok, t_pf, t_dec = out
+        if cancel_ev is not None and cancel_ev.is_set():
+          sys.stderr.write(f"[qwen4] cancelled during decode (prompt={n_pf}, cached={cached_tok}, gen={len(gen)})\n")
+          sys.stderr.flush()
+          return {"cancelled": True}
+        if st["buf"]:
+          if st["in_think"]:
+            send_chunk({"reasoning_content": st["buf"]})
+          else:
+            clean = st["buf"].replace("<|im_end|>", "").replace("<|endoftext|>", "")
+            if clean:
+              send_chunk({"content": clean})
+        if st["tool_buf"]:
+          _, calls = _qw4_parse_tool_calls(st["tool_buf"])
+          st["tool_calls"].extend(calls)
+        if st["tool_calls"]:
+          for ti, tc in enumerate(st["tool_calls"]):
+            send_chunk({"tool_calls": [{"index": ti, **tc}]})
+        finish = "tool_calls" if st["tool_calls"] else ("length" if len(gen) >= max_tok and gen[-1] not in self.r.STOP_IDS else "stop")
+        ok = True
+        pf_new = n_pf - cached_tok
+        sys.stderr.write(
+          f"[qwen4] prompt={n_pf} cached={cached_tok} pf={pf_new} ({t_pf:.2f}s, {pf_new/t_pf:.0f} t/s) "
+          f"gen={len(gen)} ({max(1, len(gen)-1)/t_dec:.1f} t/s) finish={finish}\n"
+        )
+        sys.stderr.flush()
+        return {
+          "finish_reason": finish,
+          "prompt_tokens": n_pf,
+          "cached_tokens": cached_tok,
+          "completion_tokens": len(gen),
+          "decode_tps": max(1, len(gen) - 1) / t_dec,
+          "prefill_tps": pf_new / t_pf,
+        }
+      finally:
+        self.metrics.finish_req(ok=ok)
+
+
 def main():
   ap = argparse.ArgumentParser(description="RTX 5060 Ti 16GB USB4 EXL3 V3 Max OpenAI-compatible server")
-  ap.add_argument("--model", required=True, choices=["muse-glimmer", "inkling-2-mini"])
+  ap.add_argument("--model", required=True, choices=["muse-glimmer", "inkling-2-mini", "qwen4-35b-a3b"])
   ap.add_argument("--model-dir", required=True, type=Path)
   ap.add_argument("--draft-dir", type=Path, default=None)
   ap.add_argument("--served-name", default=None)
@@ -1856,6 +2462,8 @@ def main():
   if args.model == "muse-glimmer":
     assert args.draft_dir is not None, "--draft-dir is required for muse-glimmer DFlash-2"
     engine = MuseEngine(args.model_dir, args.draft_dir, args.kv, args.max_ctx, served, spec=not args.no_spec)
+  elif args.model == "qwen4-35b-a3b":
+    engine = Qwen4Engine(args.model_dir, args.draft_dir, args.kv, args.max_ctx, served, spec=not args.no_spec)
   else:
     engine = InklingEngine(args.model_dir, args.kv, args.max_ctx, served, verify_k=args.verify_k, spec=not args.no_spec)
 
