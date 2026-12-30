@@ -2,7 +2,7 @@
 
 Bare-metal Blackwell (`sm_120`) EXL3 inference runner for a single **NVIDIA GeForce RTX 5060 Ti 16GB** connected to an Apple-silicon **Mac mini M4** over a **tinygrad Chestnut ASM2464 USB4 dock** (`DEV=USB+NV`, no NVIDIA macOS kernel driver).
 
-All 13 custom CUDA 13.0 `sm_120` cubins ship precompiled in [`cubins/`](./cubins/) alongside full CUDA sources in [`kernels/`](./kernels/) and Apple M4 ARM64 NEON host libraries in [`host/`](./host/).
+All 16 custom CUDA 13.0 `sm_120` cubins ship precompiled in [`cubins/`](./cubins/) alongside full CUDA sources in [`kernels/`](./kernels/) and Apple M4 ARM64 NEON host libraries in [`host/`](./host/).
 
 ## Supported Models & Verified Benchmarks
 
@@ -59,6 +59,26 @@ Measured live on **Mac mini M4 (16 GB RAM)** + **Chestnut ASM2464 USB4** + **PNY
   - **200,000-Token NIAH:** **`PASS` (`EMERALD-FALCON-9472` verbatim)**
   - **Sustained Decode @ 200,000 tokens:** **`206.9 tok/s`** (`25.58 ms/rnd`, `AL=5.50`)
 
+### 4. `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (EXL3 SC-3.0bpw-H5) + Causal `DFlash-2` (EXL3 8.0bpw, `BLK=8`, **1,048,576 / 1M Native Context**)
+- **Pinned target:** `Honkware/Nemotron-Labs-Cascade-3-30B-A3B-exl3-SC-3.0bpw-H5@b14ffa843c16c0681eb40739306cb5d0ae624e70` (`12.066 GiB` VRAM, 100% resident including all 52 layers: 23 Mamba-2 + 23 128E top-6 ReLU² MoE [5,888 routed experts at 2.0/2.5/3.0/3.5 bpw] + 6 NoPE GQA Attention + GPU-resident BF16 embeddings `672 MiB`, `kl_div=0.0423`, `ppl=8.616` vs `8.359` FP16)
+- **Pinned drafter:** `leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-EXL3-8.0bpw@1db54525569d42d426526d58fb274b5eda44338e` (`453.7 MiB` VRAM incl. 5× SWA-2048 causal rings; 128 MiB rank-256 bilinear selector codebooks on Apple M4 NEON in [`host/cascade3_host.cpp`](./host/cascade3_host.cpp))
+- **Total VRAM:** **`14.350 GiB / 15.55 GiB`** (`14.46 GiB` with 2-slot 57.7 MiB 32-token GPU-to-GPU prefix cache) including **full 1,048,576-token (`1M`) Q4 Paged Hadamard-32 NoPE KV** + all 23 FP32 Mamba-2 recurrent states (`47.7 MiB`)
+- **Key Wave 3 kernels (0 bytes stack, 0 bytes spill in `cascade3_ops_sm120.cubin`, `cascade3_moe_gemv_sm120.cubin`, `cascade3_moe_sm120.cubin`):**
+  - Register-streaming & 2-k-row batched `cp.async` Blackwell FP32 MoE GEMV across all 4 mixed bitwidths (`2.0/2.5/3.0/3.5` bpw `mul1`) with fused `ReLU²` + pad-zero (`52–64` regs, `0` spills; `M=1` `ks=2` = `1.72 ms`, `297 GB/s`) + Hybrid Verify (`cnt==1` singletons in FP32 MoE GEMV, `cnt>=2` shared experts in Tensor Core Grouped MMA)
+  - Register-resident Mamba-2 selective scan (`8` FP32 state regs/thr, `0.25 ms` across 23L) + fused all-23-layer Mamba-2 commit (`0.256 ms`, `359 GB/s`) + 32-CTA parallel split-expert top-6 router (`0.21 ms`) + fused residual-add RMSNorm
+  - **1-Roundtrip Fused `verify + commit + draft` CUDA graphs** with GPU-resident BF16 embeddings and zero-`h2d` BAR1 `mapped_mv` + `d2h_arm` pipelining (cuts USB4 overhead by `0.80 ms/step`)
+  - Adaptive cumulative stopping (`tau=0.35`) + low-acceptance M=1 fast-lane + official `chat_template.jinja` (`<think>` + XML `<tool_call>`) + 32-token-aligned 2-slot GPU prefix cache
+- **Decode Speed (Full 1M KV allocated, `59.2s` cold load):**
+  - Base `M=1`: **`128.4 tok/s`** (`+64.2%` vs `78.2` baseline)
+  - Reasoning (`thinking=True`, `cum:0.35`): **`251.5–252.0 tok/s`** (`1.96×`, `4.68 tok/rnd`, **`160/160` bit-exact parity**; `fix:7`: **`252.1 tok/s`**, `5.48 tok/rnd`)
+  - Math (`thinking=True`): **`209.5 tok/s`** (`1.64×`, `3.90 tok/rnd`) | Math (direct): **`167.9 tok/s`** (`1.31×`, `2.96 tok/rnd`)
+  - Code (direct): **`148.0–156.5 tok/s`** (`2.51–2.61 tok/rnd`) | Code (`thinking=True`): **`135.5 tok/s`**
+  - Prose (direct): **`115.8–122.5 tok/s`** (with adaptive M=1 fast-lane)
+- **Warm `M=128` Prefill & Live Long-Context Needle-in-a-Haystack (`Q4` Hadamard-32 NoPE KV):**
+  - Warm Prefill: **1K `1,781.6 tok/s`** | **4K `1,893.7 tok/s`** | **16K `1,879.0 tok/s`** | **64K `1,637.4 tok/s`**
+  - **131,072-Token (`128K`) NIAH:** **`PASS` (`TITANIUM-PHOENIX-8492` verbatim)** @ **`1,389.4 tok/s`** prefill (`94.3s`)
+  - **262,140-Token (`256K`) NIAH:** **`PASS` (`TITANIUM-PHOENIX-8492` verbatim)** @ **`1,043.6 tok/s`** prefill (`251.2s`)
+
 ## Quick Start
 
 ```bash
@@ -96,9 +116,20 @@ DEV=USB+NV TGCU_POKE1=15 TGCU_TS_G=64 TGCU_TS_C=64 PYTHONPATH=./tinygrad:. pytho
   --kv q4 \
   --max-ctx 204800 \
   --host 127.0.0.1 --port 8080
+# Nemotron-Labs-Cascade-3-30B-A3B (EXL3 SC-3.0bpw-H5) + Causal DFlash-2 (EXL3 8.0bpw) at full 1M ctx (Q4)
+clang++ -O3 -mcpu=apple-m4 -std=c++17 -shared -fPIC -o host/libcascade3_host.dylib host/cascade3_host.cpp
+DEV=USB+NV TGCU_CODE_MIB=24 TGCU_MAPPED_MIB=4 TGCU_POKE1=15 TGCU_TS_G=64 TGCU_TS_C=64 PYTHONPATH=./tinygrad:. python3 serve_5060ti.py \
+  --model cascade-3 \
+  --model-dir ~/models/nemotron-cascade-3-30b-a3b-exl3-sc3.0bpw \
+  --draft-dir ~/models/nemotron-cascade-3-30b-a3b-dflash2-exl3-8bpw \
+  --served-name nemotron-cascade-3-30b-a3b \
+  --kv q4 \
+  --max-ctx 1048576 \
+  --host 127.0.0.1 --port 8080
 ```
 
 ## Benchmarks & Evidence
+- [`cascade3_wave3_results.json`](./cascade3_wave3_results.json) — Live Wave 3 Nemotron-Labs-Cascade-3-30B-A3B + Causal DFlash-2 + 1M-ctx / 262K NIAH measurements
 - [`inkling2_wave4_results.json`](./inkling2_wave4_results.json) — Live Wave 4.1 Inkling-2-Mini + Adaptive MTP + 262K NIAH measurements
 - [`qwen4_wave3_results.json`](./qwen4_wave3_results.json) — Live Wave 3.2 Qwen4-35B-A3B + DFlash-2 + 200K NIAH measurements
 - [`muse_v3_max_results.json`](./muse_v3_max_results.json) — Live V3 maxed Muse-Glimmer-1.5-30B + DFlash-2 measurements

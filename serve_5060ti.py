@@ -14,6 +14,9 @@ Supports:
                     self-calibrating confidence-adaptive verify_K in {2..6} (capped <=5 for pos>=16K), exact official
                     chat_template.jinja + <|content_thinking|> / <|content_invoke_tool_json|> + 2-slot GPU prefix cache.
   - qwen4-35b-a3b : Qwen4-35B-A3B (EXL3 3.17bpw) + RadixArk DFlash-2 (W8A8, BLK=8) + Apple M4 NEON Engram, 200K Sparse QSA.
+  - cascade-3     : nvidia/Nemotron-Labs-Cascade-3-30B-A3B (EXL3 SC-3.0bpw-H5) + Causal DFlash-2 (EXL3 8.0bpw, BLK=8),
+                    1,048,576 (1M) native ctx Q4 Paged Hadamard-32 NoPE KV, 100%-resident GPU BF16 embeddings + 5,888 MoE
+                    experts + 23 Mamba-2 layers, 1-roundtrip fused verify+commit+draft CUDA graphs, 2-slot 32-tok prefix cache.
 
 All 13 custom Blackwell sm_120 cubins ship precompiled in ./cubins/ alongside CUDA sources in ./kernels/.
 """
@@ -467,6 +470,133 @@ def parse_qwen4_output(raw: str, started_in_think: bool = True):
   clean_body, tool_calls = _qw4_parse_tool_calls(body)
   content = clean_body if (clean_body or not tool_calls) else None
   return content, reasoning, tool_calls
+
+
+# ---------------------------------------------------------------------------
+# Nemotron-Labs-Cascade-3-30B-A3B official chat_template.jinja formatter & parser
+# ---------------------------------------------------------------------------
+def _cas_render_extra_keys(d: dict, handled: set) -> str:
+  if not isinstance(d, dict):
+    return ""
+  parts = []
+  for k, v in d.items():
+    if k in handled:
+      continue
+    if isinstance(v, (dict, list)):
+      parts.append(f"\n<{k}>{json.dumps(v)}</{k}>")
+    else:
+      parts.append(f"\n<{k}>{v}</{k}>")
+  return "".join(parts)
+
+
+def _cas_render_tools(tools) -> str:
+  lines = ["# Tools\n\nYou have access to the following functions:\n\n<tools>"]
+  for t in tools:
+    fn = t.get("function", t) if isinstance(t, dict) else {}
+    lines.append(f"\n<function>\n<name>{fn.get('name', '')}</name>")
+    if fn.get("description") is not None:
+      lines.append(f"\n<description>{str(fn['description']).strip()}</description>")
+    lines.append("\n<parameters>")
+    params = fn.get("parameters")
+    if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+      for pname, pfields in params["properties"].items():
+        if not isinstance(pfields, dict):
+          pfields = {}
+        lines.append(f"\n<parameter>\n<name>{pname}</name>")
+        if "type" in pfields:
+          lines.append(f"\n<type>{pfields['type']}</type>")
+        if "description" in pfields:
+          lines.append(f"\n<description>{str(pfields['description']).strip()}</description>")
+        if "enum" in pfields:
+          lines.append(f"\n<enum>{json.dumps(pfields['enum'])}</enum>")
+        lines.append(_cas_render_extra_keys(pfields, {"name", "type", "description", "enum"}))
+        lines.append("\n</parameter>")
+    if isinstance(params, dict):
+      lines.append(_cas_render_extra_keys(params, {"type", "properties", "required"}))
+      if "required" in params:
+        lines.append(f"\n<required>{json.dumps(params['required'])}</required>")
+    lines.append("\n</parameters>")
+    lines.append(_cas_render_extra_keys(fn, {"type", "name", "description", "parameters"}))
+    lines.append("\n</function>")
+  lines.append(
+    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+    "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+    "</IMPORTANT>"
+  )
+  return "".join(lines)
+
+
+def format_cascade3_prompt(messages: list, tools=None, reasoning_effort=None, enable_thinking=None) -> tuple[str, bool]:
+  """Exact match to nvidia/Nemotron-Labs-Cascade-3-30B-A3B chat_template.jinja."""
+  eff = (reasoning_effort or "").lower() if isinstance(reasoning_effort, str) else None
+  if enable_thinking is False or eff in ("none", "off"):
+    think = False
+  else:
+    think = True
+
+  if messages and messages[0].get("role") in ("system", "developer"):
+    sys_msg = _qw4_render_content(messages[0].get("content"))
+    loop_msgs = messages[1:]
+  else:
+    sys_msg = ""
+    loop_msgs = messages
+
+  out = [f"<|im_start|>system\n{sys_msg}"]
+  if tools:
+    if sys_msg:
+      out.append("\n\n")
+    out.append(_cas_render_tools(tools))
+  out.append("<|im_end|>\n")
+
+  n_msgs = len(loop_msgs)
+  for idx, m in enumerate(loop_msgs):
+    role = m.get("role", "user")
+    if role == "developer":
+      role = "system"
+    if role == "assistant":
+      reasoning = (m.get("reasoning_content") or m.get("reasoning") or "").strip()
+      body = _qw4_render_content(m.get("content"))
+      if reasoning:
+        content = f"<think>{reasoning}</think>{body.strip()}"
+      else:
+        if "<think>" not in body and "</think>" not in body:
+          content = f"<think></think>{body}"
+        else:
+          content = body
+      tcs = m.get("tool_calls") or []
+      if tcs:
+        out.append("<|im_start|>assistant\n")
+        if content.strip():
+          out.append(content.strip() + "\n")
+        else:
+          out.append("<think></think>")
+        out.append(_qw4_render_tool_calls(tcs) + "\n<|im_end|>\n")
+      else:
+        out.append(f"<|im_start|>assistant\n{content.strip()}<|im_end|>\n")
+    elif role in ("user", "system"):
+      out.append(f"<|im_start|>{role}\n{_qw4_render_content(m.get('content'))}<|im_end|>\n")
+    elif role == "tool":
+      prev_role = loop_msgs[idx - 1].get("role") if idx > 0 else None
+      next_role = loop_msgs[idx + 1].get("role") if idx + 1 < n_msgs else None
+      if prev_role != "tool":
+        out.append("<|im_start|>tool\n")
+      out.append(f"<tool_response>\n{_qw4_render_content(m.get('content'))}\n</tool_response>\n")
+      if next_role != "tool":
+        out.append("<|im_end|>\n")
+    else:
+      out.append(f"<|im_start|>{role}\n{_qw4_render_content(m.get('content'))}<|im_end|>\n")
+
+  if think:
+    out.append("<|im_start|>assistant\n<think>")
+    return "".join(out), True
+  out.append("<|im_start|>assistant\n<think></think>")
+  return "".join(out), False
 
 
 def _d2d_batch(ctx, pairs: list):
@@ -2197,13 +2327,354 @@ class Qwen4Engine:
         self.metrics.finish_req(ok=ok)
 
 
+class Cascade3Engine:
+  """100%-Resident NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (EXL3 SC-3.0bpw-H5) + Causal DFlash-2 (EXL3 8.0bpw, BLK=8)
+  + Full 1,048,576 (1M) Native Context Q4 Paged Hadamard-32 NoPE KV + 2-slot 32-token GPU-to-GPU prefix cache."""
+
+  def __init__(self, model_dir: Path, draft_dir: Path | None, kv_mode: str, max_ctx: int, served_name: str, spec: bool = True):
+    import numpy as np
+    import run_cascade3 as rc
+
+    self.np = np
+    self.served_name = served_name
+    self.max_ctx = max_ctx
+    self.spec = spec and (draft_dir is not None and (Path(draft_dir) / "model.safetensors").exists())
+    self.lock = threading.Lock()
+    self.metrics = Metrics()
+
+    r = rc.Cascade3Runner(
+      model_dir=model_dir,
+      dflash_dir=draft_dir if self.spec else None,
+      kv_mode=kv_mode,
+      max_ctx=max_ctx,
+      prefill_chunk=128,
+      use_dflash=self.spec,
+      dyn_tau=0.35,
+      use_gemv=True,
+    )
+    self.r = r
+
+    # Bit-exact 2-slot GPU-to-GPU VRAM prefix cache (aligned to 32-token KV pages!):
+    # Snapshots 23x Mamba-2 conv+SSM state (47.7 MiB) + 5x DFlash-2 SWA-2048 rings (10.0 MiB) = 57.7 MiB/slot!
+    # 6 NoPE attention layers' 32-tok pages [0..L/32-1] & sinks [0..31] are never overwritten by pos >= L!
+    self._df2_ring_bytes = rc.align256(r.DF2_SWA * r.DF2_NKV * r.DF2_HD * 2) if r.has_df2 else 0
+    self._snap_bytes = r.state_zero_bytes + (r.DF2_NL * 2 * self._df2_ring_bytes if r.has_df2 else 0)
+    self.snap_last = {"buf": r.ctx.malloc(self._snap_bytes), "ids": []}
+    self.snap_sys  = {"buf": r.ctx.malloc(self._snap_bytes), "ids": []}
+    self.global_ids = []
+
+    # Pre-instantiate hot CUDA graphs before opening HTTP port
+    r._get_graph("m1_base")
+    r._get_graph("m1")
+    for m in (128, 64, 16, 1):
+      r._get_graph(("pf", m, False, False))
+      if self.spec:
+        r._get_graph(("pf", m, True, False))
+        r._get_graph(("pf", m, True, True))
+    if self.spec:
+      r._get_graph("commit_draft")
+      for vm in range(2, 9):
+        r._get_graph(("vcd", vm))
+
+    w = self.handle_chat({"messages": [{"role": "user", "content": "Say OK."}], "enable_thinking": False, "max_tokens": 16})
+    print(f"[Cascade3] Warmup OK: {w['content']!r} ({w['decode_tps']:.1f} tok/s) | snap={2*self._snap_bytes/1048576:.1f} MiB", flush=True)
+    self.metrics = Metrics()
+    self.snap_last["ids"] = []
+    self.snap_sys["ids"] = []
+    self.global_ids = []
+
+  def _snap_pairs(self, slot: dict, saving: bool) -> list:
+    r = self.r
+    buf = slot["buf"]
+    pairs, off = [], 0
+    def add(vram_va: int, nbytes: int):
+      nonlocal off
+      pairs.append((buf + off, vram_va, nbytes) if saving else (vram_va, buf + off, nbytes))
+      off += nbytes
+    add(r.d_kv_state, r.state_zero_bytes)
+    if r.has_df2:
+      for l in range(r.DF2_NL):
+        dl = r.df2["layers"][l]
+        add(dl["k_ring"], self._df2_ring_bytes)
+        add(dl["v_ring"], self._df2_ring_bytes)
+    return pairs
+
+  def _save_snap(self, slot: dict, ids: list):
+    assert len(ids) >= 32 and len(ids) % 32 == 0
+    _d2d_batch(self.r.ctx, self._snap_pairs(slot, saving=True))
+    slot["ids"] = list(ids)
+
+  def _restore_snap(self, slot: dict):
+    _d2d_batch(self.r.ctx, self._snap_pairs(slot, saving=False))
+    self.r.pos = len(slot["ids"])
+    self.r.df2_ctx_len = self.r.pos
+
+  def _prefill_cached(self, prompt_ids: list, cancel_ev=None, sys_snap_pos=None):
+    """Bit-exact 32-token-page-aligned prefix-cached chunked prefill with cancellation."""
+    r, np = self.r, self.np
+    n = len(prompt_ids)
+    t_pf0 = time.perf_counter()
+
+    best_snap, best_len = None, 0
+    for snap in (self.snap_last, self.snap_sys):
+      s_ids = snap["ids"]
+      L = len(s_ids)
+      if L <= best_len or L >= n:
+        continue
+      if len(self.global_ids) >= L and self.global_ids[:L] == s_ids and prompt_ids[:L] == s_ids:
+        best_snap, best_len = snap, L
+
+    if best_snap is not None:
+      self._restore_snap(best_snap)
+      pos = best_len
+      self.global_ids = self.global_ids[:pos]
+    else:
+      r.reset_state()
+      pos = 0
+      self.global_ids = []
+
+    computed_pf = n - pos
+    arr = np.asarray(prompt_ids, dtype=np.int32)
+    C = r.prefill_chunk
+    df2_start = max(0, n - r.DF2_SWA)
+
+    sys_target = ((sys_snap_pos // 32) * 32) if (sys_snap_pos is not None and sys_snap_pos >= 64) else None
+    need_sys = (
+      sys_target is not None and pos < sys_target < n
+      and not (len(self.snap_sys["ids"]) == sys_target and self.snap_sys["ids"] == prompt_ids[:sys_target]
+               and len(self.global_ids) >= sys_target and self.global_ids[:sys_target] == self.snap_sys["ids"])
+    )
+    last_target = ((n - 1) // 32) * 32
+    need_last = (last_target >= 32 and last_target > pos)
+
+    while pos < n:
+      if cancel_ev is not None and cancel_ev.is_set():
+        return None
+      next_stop = n
+      if need_sys and pos < sys_target < next_stop:
+        next_stop = sys_target
+      if need_last and pos < last_target < next_stop:
+        next_stop = last_target
+      rem = next_stop - pos
+      if rem >= C:
+        m = C
+      elif rem >= 64 and C > 64:
+        m = 64
+      elif rem >= 16:
+        m = 16
+      else:
+        m = 1
+      is_last = (pos + m == n)
+      do_df2 = self.spec and (
+        (pos + m > df2_start)
+        or (need_sys and pos < sys_target and pos + m > sys_target - r.DF2_SWA)
+        or (need_last and pos < last_target and pos + m > last_target - r.DF2_SWA)
+      )
+      tok_bytes = arr[pos:pos + m].tobytes()
+      st_bytes = r._pack_state(pos, pos + m, 0, m, pos, pos + m)
+      if m == 1 and is_last:
+        g = r._get_graph("m1" if do_df2 else "m1_base")
+      else:
+        g = r._get_graph(("pf", m, do_df2, is_last))
+      r._launch_fast_sync(tok_bytes, st_bytes, g)
+      self.global_ids.extend(prompt_ids[pos:pos + m])
+      pos += m
+      r.pos = pos
+      if do_df2:
+        r.df2_ctx_len = pos
+      if need_sys and pos == sys_target:
+        self._save_snap(self.snap_sys, prompt_ids[:sys_target])
+        need_sys = False
+      if need_last and pos == last_target:
+        self._save_snap(self.snap_last, prompt_ids[:last_target])
+        need_last = False
+
+    anchor = int(r._read_out_ids(1)[0])
+    t_pf = max(1e-6, time.perf_counter() - t_pf0)
+    return anchor, best_len, computed_pf, t_pf
+
+  def handle_chat(self, req: dict, send_chunk=None, cancel_ev=None, already_queued: bool = False):
+    r = self.r
+    messages = req.get("messages") or []
+    tools = req.get("tools")
+    effort = req.get("reasoning_effort")
+    chat_kwargs = req.get("chat_template_kwargs") or {}
+    enable_thinking = req.get("enable_thinking", chat_kwargs.get("enable_thinking", None))
+    max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 4096)
+    max_tok = max(1, min(max_tok, 65536))
+
+    prompt, started_in_think = format_cascade3_prompt(messages, tools=tools, reasoning_effort=effort, enable_thinking=enable_thinking)
+    prompt_ids = r.tok.encode(prompt, add_special_tokens=False).ids
+    if len(prompt_ids) + 16 > self.max_ctx:
+      raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
+
+    sys_snap_pos = None
+    try:
+      u_idx = prompt.find("<|im_start|>user\n")
+      if u_idx > 0:
+        sp_ids = r.tok.encode(prompt[:u_idx], add_special_tokens=False).ids
+        if 64 <= len(sp_ids) < len(prompt_ids):
+          sys_snap_pos = len(sp_ids)
+    except Exception:
+      pass
+
+    if not already_queued:
+      self.metrics.start_req()
+    ok = False
+    with self.lock:
+      self.metrics.begin_gpu(was_queued=True)
+      try:
+        pf_res = self._prefill_cached(prompt_ids, cancel_ev=cancel_ev, sys_snap_pos=sys_snap_pos)
+        if pf_res is None:
+          return {"cancelled": True}
+        anchor, cached_tok, computed_pf, t_pf = pf_res
+        self.metrics.add_prefill(len(prompt_ids), t_pf, computed_toks=computed_pf)
+
+        acc_ids = []
+        st = {"pos": 0, "in_think": started_in_think, "in_tool": False, "buf": "", "tool_buf": "", "tool_calls": []}
+
+        def on_batch(new_ids):
+          self.metrics.add_gen(len(new_ids))
+          if send_chunk is None:
+            return
+          acc_ids.extend(new_ids)
+          full = r.tok.decode(acc_ids, skip_special_tokens=False)
+          cut = len(full)
+          if full.endswith("\ufffd"):
+            cut = full.rfind("\ufffd")
+          lt = full.rfind("<", max(st["pos"], cut - 24), cut)
+          if lt >= st["pos"] and ">" not in full[lt:cut]:
+            cut = lt
+          delta = full[st["pos"]:cut]
+          if not delta:
+            return
+          st["pos"] = cut
+          buf = st["buf"] + delta
+          st["buf"] = ""
+          while buf:
+            if st["in_think"]:
+              ti = buf.find("</think>")
+              if ti < 0:
+                send_chunk({"reasoning_content": buf})
+                buf = ""
+                break
+              if ti > 0:
+                send_chunk({"reasoning_content": buf[:ti]})
+              st["in_think"] = False
+              buf = buf[ti + len("</think>"):].lstrip("\n")
+            elif st["in_tool"]:
+              ei = buf.find("</tool_call>")
+              if ei < 0:
+                st["tool_buf"] += buf
+                buf = ""
+                break
+              st["tool_buf"] += buf[:ei + len("</tool_call>")]
+              _, calls = _qw4_parse_tool_calls(st["tool_buf"])
+              st["tool_calls"].extend(calls)
+              st["tool_buf"] = ""
+              st["in_tool"] = False
+              buf = buf[ei + len("</tool_call>"):]
+            else:
+              tci = buf.find("<tool_call>")
+              if tci < 0:
+                clean = buf.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                if clean:
+                  send_chunk({"content": clean})
+                buf = ""
+                break
+              if tci > 0:
+                clean = buf[:tci].replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                if clean:
+                  send_chunk({"content": clean})
+              st["in_tool"] = True
+              st["tool_buf"] = "<tool_call>"
+              buf = buf[tci + len("<tool_call>"):]
+
+        if self.spec:
+          gen, stats = r.generate_dflash2(
+            prompt_ids, max_new_tokens=max_tok, tau=0.35, auto_fastlane=True,
+            on_batch=on_batch, cancel_ev=cancel_ev, already_prefilled_anchor=anchor, prefill_dt=t_pf,
+          )
+        else:
+          gen, stats = r.generate_base(
+            prompt_ids, max_new_tokens=max_tok,
+            on_batch=on_batch, cancel_ev=cancel_ev, already_prefilled_anchor=anchor, prefill_dt=t_pf,
+          )
+        if stats.get("cancelled"):
+          return {"cancelled": True}
+
+        # Keep global_ids conservatively synced to committed prompt prefix (generation diverges from KV only on tail)
+        self.global_ids.extend(gen[:-1])
+        t_dec = max(1e-6, stats.get("decode_s", 1e-6))
+
+        if send_chunk is not None:
+          if acc_ids:
+            full = r.tok.decode(acc_ids, skip_special_tokens=False)
+            tail = full[st["pos"]:]
+            if tail:
+              if st["in_think"]:
+                send_chunk({"reasoning_content": tail})
+              elif st["in_tool"]:
+                st["tool_buf"] += tail
+              else:
+                clean = tail.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                if clean:
+                  send_chunk({"content": clean})
+          if st["tool_buf"]:
+            _, calls = _qw4_parse_tool_calls(st["tool_buf"])
+            st["tool_calls"].extend(calls)
+          if st["tool_calls"]:
+            for ti, tc in enumerate(st["tool_calls"]):
+              send_chunk({"tool_calls": [{"index": ti, **tc}]})
+          finish = "tool_calls" if st["tool_calls"] else ("length" if len(gen) >= max_tok and gen[-1] not in r.STOP_IDS else "stop")
+          ok = True
+          pf_new = len(prompt_ids) - cached_tok
+          sys.stderr.write(
+            f"[cascade3] prompt={len(prompt_ids)} cached={cached_tok} pf={pf_new} ({t_pf:.2f}s, {pf_new/t_pf:.0f} t/s) "
+            f"gen={len(gen)} ({max(1, len(gen)-1)/t_dec:.1f} t/s) finish={finish}\n"
+          )
+          sys.stderr.flush()
+          return {
+            "finish_reason": finish,
+            "prompt_tokens": len(prompt_ids),
+            "cached_tokens": cached_tok,
+            "completion_tokens": len(gen),
+            "decode_tps": max(1, len(gen) - 1) / t_dec,
+            "prefill_tps": pf_new / t_pf,
+          }
+
+        raw = r.tok.decode(gen, skip_special_tokens=False)
+        content, reasoning, tool_calls = parse_qwen4_output(raw, started_in_think=started_in_think)
+        finish = "tool_calls" if tool_calls else ("length" if len(gen) >= max_tok and gen[-1] not in r.STOP_IDS else "stop")
+        ok = True
+        pf_new = len(prompt_ids) - cached_tok
+        sys.stderr.write(
+          f"[cascade3] prompt={len(prompt_ids)} cached={cached_tok} pf={pf_new} ({t_pf:.2f}s, {pf_new/t_pf:.0f} t/s) "
+          f"gen={len(gen)} ({max(1, len(gen)-1)/t_dec:.1f} t/s) finish={finish}\n"
+        )
+        sys.stderr.flush()
+        return {
+          "content": content,
+          "reasoning_content": reasoning,
+          "tool_calls": tool_calls,
+          "finish_reason": finish,
+          "prompt_tokens": len(prompt_ids),
+          "cached_tokens": cached_tok,
+          "completion_tokens": len(gen),
+          "decode_tps": max(1, len(gen) - 1) / t_dec,
+          "prefill_tps": pf_new / t_pf,
+        }
+      finally:
+        self.metrics.finish_req(ok=ok)
+
+
 def main():
   ap = argparse.ArgumentParser(description="RTX 5060 Ti 16GB USB4 EXL3 V3 Max OpenAI-compatible server")
-  ap.add_argument("--model", required=True, choices=["muse-glimmer", "inkling-2-mini", "qwen4-35b-a3b"])
+  ap.add_argument("--model", required=True, choices=["muse-glimmer", "inkling-2-mini", "qwen4-35b-a3b", "cascade-3"])
   ap.add_argument("--model-dir", required=True, type=Path)
   ap.add_argument("--draft-dir", type=Path, default=None)
   ap.add_argument("--served-name", default=None)
-  ap.add_argument("--kv", default="k3v2", choices=["q4", "k4v3", "k3v2", "k2v2", "hybrid"])
+  ap.add_argument("--kv", default="k3v2", choices=["q4", "q8", "k4v3", "k3v2", "k2v2", "hybrid"])
   ap.add_argument("--max-ctx", type=int, default=204800)
   ap.add_argument("--verify-k", type=int, default=6, help="Inkling-2-Mini MTP verify width (optimal=6)")
   ap.add_argument("--no-spec", action="store_true", help="Disable speculative decoding")
@@ -2219,6 +2690,8 @@ def main():
     engine = MuseEngine(args.model_dir, args.draft_dir, args.kv, args.max_ctx, served, spec=not args.no_spec)
   elif args.model == "qwen4-35b-a3b":
     engine = Qwen4Engine(args.model_dir, args.draft_dir, args.kv, args.max_ctx, served, spec=not args.no_spec)
+  elif args.model == "cascade-3":
+    engine = Cascade3Engine(args.model_dir, args.draft_dir, args.kv, args.max_ctx, served, spec=not args.no_spec)
   else:
     engine = InklingEngine(args.model_dir, args.kv, args.max_ctx, served, verify_k=args.verify_k, spec=not args.no_spec)
 

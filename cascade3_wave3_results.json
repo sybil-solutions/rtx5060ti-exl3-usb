@@ -1,0 +1,94 @@
+{
+  "model": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+  "weights": "Honkware/Nemotron-Labs-Cascade-3-30B-A3B-exl3-SC-3.0bpw-H5",
+  "drafter": "leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-EXL3-8.0bpw",
+  "max_ctx": 1048576,
+  "kv_mode": "q4",
+  "vram_gib": 14.35,
+  "domains": {
+    "code": {
+      "thinking": false,
+      "base_tps": 128.1,
+      "df2_tps": 148.0,
+      "speedup": 1.16,
+      "tok_per_round": 2.51,
+      "avg_verify_m": 3.44,
+      "m1_steps": 21,
+      "parity": "2/160",
+      "first_diff": 2
+    },
+    "math": {
+      "thinking": false,
+      "base_tps": 128.3,
+      "df2_tps": 167.9,
+      "speedup": 1.31,
+      "tok_per_round": 2.96,
+      "avg_verify_m": 4.3,
+      "m1_steps": 0,
+      "parity": "11/160",
+      "first_diff": 7
+    },
+    "prose": {
+      "thinking": false,
+      "base_tps": 128.1,
+      "df2_tps": 115.8,
+      "speedup": 0.9,
+      "tok_per_round": 1.56,
+      "avg_verify_m": 2.39,
+      "m1_steps": 96,
+      "parity": "13/160",
+      "first_diff": 13
+    },
+    "reasoning": {
+      "thinking": true,
+      "base_tps": 128.0,
+      "df2_tps": 251.5,
+      "speedup": 1.96,
+      "tok_per_round": 4.68,
+      "avg_verify_m": 5.18,
+      "m1_steps": 0,
+      "parity": "160/160",
+      "first_diff": -1
+    },
+    "math_think": {
+      "thinking": true,
+      "base_tps": 128.0,
+      "df2_tps": 209.5,
+      "speedup": 1.64,
+      "tok_per_round": 3.9,
+      "avg_verify_m": 4.9,
+      "m1_steps": 0,
+      "parity": "65/160",
+      "first_diff": 43
+    },
+    "code_think": {
+      "thinking": true,
+      "base_tps": 128.2,
+      "df2_tps": 135.5,
+      "speedup": 1.06,
+      "tok_per_round": 2.18,
+      "avg_verify_m": 2.8,
+      "m1_steps": 48,
+      "parity": "16/160",
+      "first_diff": 15
+    }
+  },
+  "prefill": {
+    "1024": {
+      "s": 0.57,
+      "tps": 1781.6
+    },
+    "4096": {
+      "s": 2.16,
+      "tps": 1893.7
+    },
+    "16384": {
+      "s": 8.72,
+      "tps": 1879.0
+    },
+    "65536": {
+      "s": 40.02,
+      "tps": 1637.4
+    }
+  }
+}

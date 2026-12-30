@@ -365,8 +365,9 @@ void exl3_moe_splitk_kernel(
         float4* sh_c4 = reinterpret_cast<float4*>(sh_c);
         float* partials = reinterpret_cast<float*>(locks + EXL3_SLOT_OFFSET);
         const size_t slice_stride_f4 = ((size_t) size_m * TILESIZE_N) >> 2;
+        const int lock_idx = blockIdx.x;
         float4* tile_partials4 = reinterpret_cast<float4*>(partials)
-            + (size_t) (tile_n * ksplit) * slice_stride_f4;
+            + (size_t) (lock_idx * ksplit) * slice_stride_f4;
         float4* my_slot4 = tile_partials4 + (size_t) slice * slice_stride_f4;
 
         for (int idx = tid; idx < total_f4; idx += THREADS)
@@ -377,9 +378,9 @@ void exl3_moe_splitk_kernel(
 
         if (tid == 0)
         {
-            int done = atomicAdd(&locks[tile_n], 1);
+            int done = atomicAdd(&locks[lock_idx], 1);
             int last = (done == ksplit - 1) ? 1 : 0;
-            if (last) locks[tile_n] = 0;
+            if (last) locks[lock_idx] = 0;
             is_last_sh = last;
         }
         __syncthreads();
