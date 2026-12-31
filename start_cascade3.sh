@@ -21,7 +21,7 @@ trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT INT TERM
   --model-dir "$HOME/models/nemotron-cascade-3-30b-a3b-exl3-sc3.0bpw" \
   --draft-dir "$HOME/models/nemotron-cascade-3-30b-a3b-dflash2-exl3-8bpw" \
   --served-name nemotron-cascade-3-30b-a3b \
-  --kv q4 \
-  --max-ctx 1048576 \
+  --kv q8 \
+  --max-ctx 262144 \
   --host 127.0.0.1 \
   --port 18080
