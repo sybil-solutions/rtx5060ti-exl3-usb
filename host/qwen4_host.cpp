@@ -20,12 +20,34 @@
 
 #include <algorithm>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #endif
+
+template <typename Fn>
+static inline void parallel_for(size_t n_tasks, bool interactive, Fn &&fn) {
+  if (n_tasks <= 1) {
+    if (n_tasks == 1) fn(0);
+    return;
+  }
+#ifdef __APPLE__
+  dispatch_qos_class_t qos = interactive ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+  dispatch_apply(n_tasks, dispatch_get_global_queue(qos, 0), ^(size_t i) { fn(i); });
+#else
+  (void)interactive;
+  std::vector<std::thread> workers;
+  workers.reserve(n_tasks - 1);
+  for (size_t i = 1; i < n_tasks; ++i) {
+    workers.emplace_back([&, i]() { fn(i); });
+  }
+  fn(0);
+  for (auto &t : workers) t.join();
+#endif
+}
 
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -339,15 +361,11 @@ struct Qwen4Host {
         fprintf(stderr, "qwen4_host: WARN ngram cache mmap %d MiB failed\n", ngram_cache_mb);
       } else {
         const size_t total_ways = (size_t)(n_sets * 4ULL);
-#ifdef __APPLE__
         const size_t n_blk = 8;
-        dispatch_apply(n_blk, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+        parallel_for(n_blk, false, [&](size_t bi) {
           size_t i0 = (total_ways * bi) / n_blk, i1 = (total_ways * (bi + 1)) / n_blk;
           for (size_t i = i0; i < i1; ++i) { cache[i].uid = 0xFFFFFFFFu; cache[i].age = 0; }
         });
-#else
-        for (size_t i = 0; i < total_ways; ++i) { cache[i].uid = 0xFFFFFFFFu; cache[i].age = 0; }
-#endif
         fprintf(stderr, "[qwen4_host] Engram RAM cache = %.1f MiB (%llu sets x 4 ways, F_NOCACHE=1)\n",
                 cache_bytes / 1048576.0, (unsigned long long)n_sets);
       }
@@ -496,17 +514,15 @@ struct Qwen4Host {
   }
 
   void decode_embed_batch(const int *tok_ids, int M, uint16_t *out_f16) const {
-#ifdef __APPLE__
     if (M >= 8) {
       size_t n_thr = std::min<size_t>((size_t)((M + 3) / 4), 8);
-      dispatch_apply(n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ti) {
+      parallel_for(n_thr, true, [&](size_t ti) {
         size_t m0 = ((size_t)M * ti) / n_thr, m1 = ((size_t)M * (ti + 1)) / n_thr;
         for (size_t m = m0; m < m1; ++m)
           decode_embed_one(tok_ids[m], out_f16 + m * H_DIM);
       });
       return;
     }
-#endif
     for (int m = 0; m < M; ++m)
       decode_embed_one(tok_ids[m], out_f16 + (size_t)m * H_DIM);
   }
@@ -628,17 +644,13 @@ struct Qwen4Host {
           mm_p[m] = mask;
         }
       };
-#ifdef __APPLE__
       if (M < 12) run_range(0, (size_t)M);
       else {
         size_t n_thr = std::min<size_t>((size_t)((M + 3) / 4), 8);
-        dispatch_apply(n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ti) {
+        parallel_for(n_thr, true, [&](size_t ti) {
           run_range(((size_t)M * ti) / n_thr, ((size_t)M * (ti + 1)) / n_thr);
         });
       }
-#else
-      run_range(0, (size_t)M);
-#endif
     } else {
       std::fill(mm.begin(), mm.end(), (uint16_t)0xFFFFu);
     }
@@ -660,28 +672,14 @@ struct Qwen4Host {
       uint8_t *raw_p = raw_miss.data();
       const uint64_t *soff_p = shard_off;
       int nfd = ng_fd;
-#ifdef __APPLE__
       size_t n_thr = std::min<size_t>(nm, 32);
-      if (n_thr <= 1) {
-        for (size_t k = 0; k < nm; ++k) {
+      parallel_for(n_thr, true, [&](size_t ti) {
+        size_t k0 = (nm * ti) / n_thr, k1 = (nm * (ti + 1)) / n_thr;
+        for (size_t k = k0; k < k1; ++k) {
           uint32_t u = uids[miss_p[k]];
           read_file_exact(nfd, raw_p + k * ROW_BYTES, ROW_BYTES, soff_p[u / ROWS_PER_SHARD] + (u % ROWS_PER_SHARD) * ROW_BYTES);
         }
-      } else {
-        dispatch_apply(n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ti) {
-          size_t k0 = (nm * ti) / n_thr, k1 = (nm * (ti + 1)) / n_thr;
-          for (size_t k = k0; k < k1; ++k) {
-            uint32_t u = uids[miss_p[k]];
-            read_file_exact(nfd, raw_p + k * ROW_BYTES, ROW_BYTES, soff_p[u / ROWS_PER_SHARD] + (u % ROWS_PER_SHARD) * ROW_BYTES);
-          }
-        });
-      }
-#else
-      for (size_t k = 0; k < nm; ++k) {
-        uint32_t u = uids[miss_p[k]];
-        read_file_exact(nfd, raw_p + k * ROW_BYTES, ROW_BYTES, soff_p[u / ROWS_PER_SHARD] + (u % ROWS_PER_SHARD) * ROW_BYTES);
-      }
-#endif
+      });
       nvme_misses += nm;
       if (cache && n_sets > 0) {
         for (size_t k = 0; k < nm; ++k) {
@@ -700,19 +698,16 @@ struct Qwen4Host {
           }
         }
       }
-#ifdef __APPLE__
       if (nm >= 32) {
         size_t d_thr = std::min<size_t>(nm / 16, 10);
-        dispatch_apply(d_thr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ti) {
+        parallel_for(d_thr, true, [&](size_t ti) {
           size_t k0 = (nm * ti) / d_thr, k1 = (nm * (ti + 1)) / d_thr;
           for (size_t k = k0; k < k1; ++k) {
             int idx = miss_p[k];
             decode_row_k8(raw_p + k * ROW_BYTES, idx % N_HEADS, ple_f16_out + (size_t)(idx / N_HEADS) * H_DIM + (size_t)(idx % N_HEADS) * HEAD_DIM);
           }
         });
-      } else
-#endif
-      {
+      } else {
         for (size_t k = 0; k < nm; ++k) {
           int idx = miss_idx[k];
           decode_row_k8(raw_miss.data() + k * ROW_BYTES, idx % N_HEADS,
@@ -892,15 +887,13 @@ void qw4h_quantize_w8_rows(const uint16_t *src, int8_t *dst_i8, uint16_t *dst_sc
       }
     }
   };
-#ifdef __APPLE__
   size_t n_thr = std::min<size_t>((size_t)std::max(1, rows / 64), 8);
   if (n_thr > 1) {
-    dispatch_apply(n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ti) {
+    parallel_for(n_thr, false, [&](size_t ti) {
       work((int)(((size_t)rows * ti) / n_thr), (int)(((size_t)rows * (ti + 1)) / n_thr));
     });
     return;
   }
-#endif
   work(0, rows);
 }
 
@@ -908,17 +901,12 @@ void qw4h_quantize_w8_rows(const uint16_t *src, int8_t *dst_i8, uint16_t *dst_sc
 void qw4h_pread_gather(const int32_t *fds, uint8_t *dst, const uint64_t *file_offs,
                        const uint64_t *lens, const uint64_t *dst_offs, int count) {
   if (count <= 0) return;
-#ifdef __APPLE__
   size_t n_thr = std::min<size_t>((size_t)count, 16);
-  dispatch_apply(n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ti) {
+  parallel_for(n_thr, false, [&](size_t ti) {
     size_t i0 = ((size_t)count * ti) / n_thr, i1 = ((size_t)count * (ti + 1)) / n_thr;
     for (size_t i = i0; i < i1; ++i)
       read_file_exact(fds[i], dst + dst_offs[i], (size_t)lens[i], file_offs[i]);
   });
-#else
-  for (int i = 0; i < count; ++i)
-    read_file_exact(fds[i], dst + dst_offs[i], (size_t)lens[i], file_offs[i]);
-#endif
 }
 
 } // extern "C"
