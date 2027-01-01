@@ -427,20 +427,131 @@ def format_qwen4_prompt(messages: list, tools=None, reasoning_effort=None, enabl
   return "".join(out), True
 
 
-def _qw4_parse_tool_calls(text: str) -> tuple[str, list]:
+_QW4_INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
+_QW4_FLOAT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)$")
+
+
+def _qw4_tool_param_types(tools) -> dict[str, dict[str, tuple[str | None, bool]]]:
+  """Build {func_name: {param_name: (schema_type, nullable)}} from OpenAI tools list."""
+  out: dict[str, dict[str, tuple[str | None, bool]]] = {}
+  if not tools:
+    return out
+  for tool in tools:
+    if not isinstance(tool, dict):
+      continue
+    fn = tool.get("function", tool)
+    if not isinstance(fn, dict) or not fn.get("name"):
+      continue
+    props = (fn.get("parameters") or {}).get("properties")
+    if isinstance(props, dict):
+      pmap: dict[str, tuple[str | None, bool]] = {}
+      for pk, ps in props.items():
+        if not isinstance(ps, dict):
+          continue
+        raw_t = ps.get("type")
+        if isinstance(raw_t, str):
+          pmap[pk] = (None, True) if raw_t == "null" else (raw_t, False)
+        elif isinstance(raw_t, list):
+          str_types = [t for t in raw_t if isinstance(t, str)]
+          nullable = "null" in str_types
+          non_null = [t for t in str_types if t != "null"]
+          if len(non_null) == 1:
+            pmap[pk] = (non_null[0], nullable)
+          elif len(non_null) == 0 and nullable:
+            pmap[pk] = (None, True)
+      out[fn["name"]] = pmap
+  return out
+
+
+def _qw4_coerce_param(raw_v: str, schema_spec: str | tuple[str | None, bool] | None = None):
+  """Coerce XML tool parameter text to typed JSON scalars while respecting tool schemas."""
+  if isinstance(schema_spec, tuple):
+    schema_type, nullable = schema_spec
+  else:
+    schema_type, nullable = schema_spec, False
+  s = raw_v.strip()
+  if nullable and s.lower() == "null":
+    return None
+  if schema_type == "string":
+    return raw_v
+  if schema_type == "boolean":
+    sl = s.lower()
+    if sl == "true":
+      return True
+    if sl == "false":
+      return False
+    return raw_v
+  if schema_type == "integer":
+    if _QW4_INT_RE.match(s):
+      try:
+        return int(s)
+      except Exception:
+        return raw_v
+    return raw_v
+  if schema_type == "number":
+    if _QW4_INT_RE.match(s):
+      try:
+        return int(s)
+      except Exception:
+        return raw_v
+    if _QW4_FLOAT_RE.match(s):
+      try:
+        fv = float(s)
+        return fv if math.isfinite(fv) else raw_v
+      except Exception:
+        return raw_v
+    return raw_v
+  if schema_type == "object":
+    try:
+      parsed = json.loads(s)
+      return parsed if isinstance(parsed, dict) else raw_v
+    except Exception:
+      return raw_v
+  if schema_type == "array":
+    try:
+      parsed = json.loads(s)
+      return parsed if isinstance(parsed, list) else raw_v
+    except Exception:
+      return raw_v
+  if nullable and schema_type is None:
+    return raw_v
+  # Untyped fallback (no schema provided or param omitted from schema)
+  sl = s.lower()
+  if sl == "true":
+    return True
+  if sl == "false":
+    return False
+  if sl == "null":
+    return None
+  if s and s[0] in "{[":
+    try:
+      return json.loads(s)
+    except Exception:
+      return raw_v
+  if _QW4_INT_RE.match(s):
+    try:
+      return int(s)
+    except Exception:
+      return raw_v
+  if _QW4_FLOAT_RE.match(s):
+    try:
+      fv = float(s)
+      return fv if math.isfinite(fv) else raw_v
+    except Exception:
+      return raw_v
+  return raw_v
+
+
+def _qw4_parse_tool_calls(text: str, tools=None) -> tuple[str, list]:
   calls = []
+  schema_map = _qw4_tool_param_types(tools)
   def _sub(m):
     fname = m.group(1).strip()
+    ptypes = schema_map.get(fname, {})
     args = {}
     for pm in _QW4_PARAM_RE.finditer(m.group(2)):
       k, raw_v = pm.group(1).strip(), pm.group(2)
-      v = raw_v
-      if raw_v in ("true", "false", "null") or (raw_v and raw_v[0] in "{["):
-        try:
-          v = json.loads(raw_v)
-        except Exception:
-          v = raw_v
-      args[k] = v
+      args[k] = _qw4_coerce_param(raw_v, ptypes.get(k))
     calls.append({
       "id": f"call_{uuid.uuid4().hex[:12]}",
       "type": "function",
@@ -451,7 +562,7 @@ def _qw4_parse_tool_calls(text: str) -> tuple[str, list]:
   return clean, calls
 
 
-def parse_qwen4_output(raw: str, started_in_think: bool = True):
+def parse_qwen4_output(raw: str, started_in_think: bool = True, tools=None):
   """Split Qwen4 raw output into (content, reasoning_content, tool_calls)."""
   s = raw.replace("<|im_end|>", "").replace("<|endoftext|>", "")
   reasoning = None
@@ -467,7 +578,7 @@ def parse_qwen4_output(raw: str, started_in_think: bool = True):
     r_part, post = rest.split("</think>", 1)
     reasoning = r_part.strip() or None
     body = (pre + post)
-  clean_body, tool_calls = _qw4_parse_tool_calls(body)
+  clean_body, tool_calls = _qw4_parse_tool_calls(body, tools=tools)
   content = clean_body if (clean_body or not tool_calls) else None
   return content, reasoning, tool_calls
 
@@ -2204,7 +2315,7 @@ class Qwen4Engine:
             return {"cancelled": True}
           gen, n_pf, cached_tok, t_pf, t_dec = out
           raw = self.r.tok.decode(gen, skip_special_tokens=False)
-          content, reasoning, tool_calls = parse_qwen4_output(raw, started_in_think=started_in_think)
+          content, reasoning, tool_calls = parse_qwen4_output(raw, started_in_think=started_in_think, tools=tools)
           finish = "tool_calls" if tool_calls else ("length" if len(gen) >= max_tok and gen[-1] not in self.r.STOP_IDS else "stop")
           ok = True
           pf_new = n_pf - cached_tok
@@ -2263,7 +2374,7 @@ class Qwen4Engine:
                 buf = ""
                 break
               st["tool_buf"] += buf[:ei + len("</tool_call>")]
-              _, calls = _qw4_parse_tool_calls(st["tool_buf"])
+              _, calls = _qw4_parse_tool_calls(st["tool_buf"], tools=tools)
               st["tool_calls"].extend(calls)
               st["tool_buf"] = ""
               st["in_tool"] = False
@@ -2302,7 +2413,7 @@ class Qwen4Engine:
             if clean:
               send_chunk({"content": clean})
         if st["tool_buf"]:
-          _, calls = _qw4_parse_tool_calls(st["tool_buf"])
+          _, calls = _qw4_parse_tool_calls(st["tool_buf"], tools=tools)
           st["tool_calls"].extend(calls)
         if st["tool_calls"]:
           for ti, tc in enumerate(st["tool_calls"]):
