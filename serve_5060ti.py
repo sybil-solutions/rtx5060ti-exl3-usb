@@ -431,127 +431,311 @@ _QW4_INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 _QW4_FLOAT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)$")
 
 
-def _qw4_tool_param_types(tools) -> dict[str, dict[str, tuple[str | None, bool]]]:
-  """Build {func_name: {param_name: (schema_type, nullable)}} from OpenAI tools list."""
-  out: dict[str, dict[str, tuple[str | None, bool]]] = {}
-  if not tools:
-    return out
-  for tool in tools:
+_QW4_VALUE_TYPES = {str: "string", bool: "boolean", int: "integer", float: "number",
+                    dict: "object", list: "array", type(None): "null"}
+_QW4_ALL_TYPES = frozenset(_QW4_VALUE_TYPES.values())
+_Qw4ParamSpec = tuple[str | frozenset[str] | None, bool]
+
+
+def _qw4_json_eq(a, b) -> bool:
+  stack = [(a, b)]
+  while stack:
+    x, y = stack.pop()
+    if isinstance(x, bool) or isinstance(y, bool):
+      if type(x) is not type(y) or x != y:
+        return False
+    elif isinstance(x, (int, float)) and isinstance(y, (int, float)):
+      if x != y:
+        return False
+    elif isinstance(x, list) and isinstance(y, list):
+      if len(x) != len(y):
+        return False
+      stack.extend(zip(x, y))
+    elif isinstance(x, dict) and isinstance(y, dict):
+      if x.keys() != y.keys():
+        return False
+      stack.extend((x[k], y[k]) for k in x)
+    elif type(x) is not type(y) or x != y:
+      return False
+  return True
+
+
+def _qw4_resolve_ref(ref, root):
+  if not isinstance(ref, str) or not ref.startswith(("#/$defs/", "#/definitions/")):
+    return None
+  target = root
+  for part in ref[2:].split("/"):
+    if not isinstance(target, dict) or part.replace("~1", "/").replace("~0", "~") not in target:
+      return None
+    target = target[part.replace("~1", "/").replace("~0", "~")]
+  return target
+
+
+def _qw4_value_matches(val, schema, root, memo=None, active=None, depth=0) -> bool | None:
+  """Check candidate coerced value against JSON Schema type/const/enum/combinators."""
+  if depth > 64:
+    return None
+  if isinstance(schema, bool):
+    return schema
+  if not isinstance(schema, dict):
+    return None
+  if memo is None:
+    memo = {}
+  if active is None:
+    active = set()
+  sid = id(schema)
+  if sid in active:
+    return None
+  key = (sid, depth)
+  if key in memo:
+    return memo[key]
+
+  vt = _QW4_VALUE_TYPES.get(type(val))
+  if vt is None:
+    return False
+  val_types = {"integer", "number"} if (vt == "integer" or (vt == "number" and val.is_integer())) else {vt}
+
+  raw = schema.get("type")
+  if isinstance(raw, str):
+    if raw not in val_types:
+      memo[key] = False
+      return False
+  elif isinstance(raw, list):
+    declared = {t for t in raw if isinstance(t, str)}
+    if not (val_types & declared):
+      memo[key] = False
+      return False
+  if "const" in schema and not _qw4_json_eq(val, schema["const"]):
+    memo[key] = False
+    return False
+  if isinstance(schema.get("enum"), list) and not any(_qw4_json_eq(val, e) for e in schema["enum"]):
+    memo[key] = False
+    return False
+
+  active.add(sid)
+  try:
+    if "$ref" in schema:
+      target = _qw4_resolve_ref(schema["$ref"], root)
+      if target is None:
+        return None
+      matched = _qw4_value_matches(val, target, root, memo, active, depth + 1)
+      if not matched:
+        if matched is False:
+          memo[key] = False
+        return matched
+
+    for keyword in ("allOf", "anyOf", "oneOf"):
+      branches = schema.get(keyword)
+      if not isinstance(branches, list):
+        continue
+      results = []
+      for branch in branches:
+        res = _qw4_value_matches(val, branch, root, memo, active, depth + 1)
+        if res is None:
+          return None
+        results.append(res)
+      if keyword == "allOf" and not all(results):
+        memo[key] = False
+        return False
+      if keyword == "anyOf" and not any(results):
+        memo[key] = False
+        return False
+      if keyword == "oneOf" and sum(results) != 1:
+        memo[key] = False
+        return False
+  finally:
+    active.discard(sid)
+
+  if not any(k in schema for k in ("type", "const", "enum", "$ref", "allOf", "anyOf", "oneOf")):
+    if "properties" in schema and vt != "object":
+      memo[key] = False
+      return False
+    if "items" in schema and vt != "array":
+      memo[key] = False
+      return False
+  memo[key] = True
+  return True
+
+
+def _qw4_schema_types(schema, root, memo, active=None, depth=0):
+  """Infer disjoint conversion targets. None signals incomplete resolution."""
+  if depth > 64:
+    return None
+  if isinstance(schema, bool):
+    return _QW4_ALL_TYPES if schema else frozenset()
+  if not isinstance(schema, dict):
+    return None
+  if active is None:
+    active = set()
+  sid = id(schema)
+  if sid in active:
+    return None
+  key = (sid, depth)
+  if key in memo:
+    return memo[key]
+
+  # Expand declared numbers once. After composition "number" alone means
+  # non-integral numbers, since oneOf can exclude just the integer subset.
+  constraints = []
+  raw = schema.get("type")
+  if isinstance(raw, str):
+    constraints.append({raw})
+  elif isinstance(raw, list):
+    constraints.append({t for t in raw if isinstance(t, str)})
+  if "const" in schema:
+    constraints.append({_QW4_VALUE_TYPES.get(type(schema["const"]))})
+  if isinstance(schema.get("enum"), list):
+    constraints.append({_QW4_VALUE_TYPES.get(type(v)) for v in schema["enum"]})
+  for types in constraints:
+    if "number" in types:
+      types.add("integer")
+
+  active.add(sid)
+  try:
+    if "$ref" in schema:
+      target = _qw4_resolve_ref(schema["$ref"], root)
+      if target is None:
+        return None
+      resolved = _qw4_schema_types(target, root, memo, active, depth + 1)
+      if resolved is None:
+        return None
+      constraints.append(resolved)
+
+    for keyword in ("anyOf", "oneOf", "allOf"):
+      branches = schema.get(keyword)
+      if not isinstance(branches, list):
+        continue
+      choices = []
+      unrestricted = []
+      for branch in branches:
+        types = _qw4_schema_types(branch, root, memo, active, depth + 1)
+        if types is None:
+          return None
+        choices.append(types)
+        is_narrowed = isinstance(branch, dict) and (
+          "const" in branch or "enum" in branch or "$ref" in branch or "allOf" in branch or "anyOf" in branch or "oneOf" in branch
+        )
+        unrestricted.append(frozenset() if is_narrowed else types)
+      if keyword == "allOf":
+        constraints.extend(choices)
+      elif keyword == "oneOf":
+        # Only statically drop a type when >=2 branches accept that entire type unrestrictedly.
+        # Value-narrowed branches (const/enum/composed) are checked per candidate value.
+        constraints.append({t for t in _QW4_ALL_TYPES if any(t in c for c in choices) and sum(t in u for u in unrestricted) < 2})
+      else:
+        constraints.append(set().union(*choices))
+  finally:
+    active.discard(sid)
+
+  if not constraints:
+    if "properties" in schema:
+      constraints.append({"object"})
+    elif "items" in schema:
+      constraints.append({"array"})
+  allowed = _QW4_ALL_TYPES.intersection(*constraints)
+  memo[key] = allowed
+  return allowed
+
+
+def _qw4_tool_param_types(tools) -> dict[str, dict[str, _Qw4ParamSpec]]:
+  """Keep the (type, nullable) format, using sets for disjoint conversion targets."""
+  out = {}
+  for tool in tools or ():
     if not isinstance(tool, dict):
       continue
     fn = tool.get("function", tool)
     if not isinstance(fn, dict) or not fn.get("name"):
       continue
-    props = (fn.get("parameters") or {}).get("properties")
-    if isinstance(props, dict):
-      pmap: dict[str, tuple[str | None, bool]] = {}
-      for pk, ps in props.items():
-        if not isinstance(ps, dict):
-          continue
-        raw_t = ps.get("type")
-        if isinstance(raw_t, str):
-          pmap[pk] = (None, True) if raw_t == "null" else (raw_t, False)
-        elif isinstance(raw_t, list):
-          str_types = [t for t in raw_t if isinstance(t, str)]
-          nullable = "null" in str_types
-          non_null = [t for t in str_types if t != "null"]
-          if len(non_null) == 1:
-            pmap[pk] = (non_null[0], nullable)
-          elif len(non_null) == 0 and nullable:
-            pmap[pk] = (None, True)
-      out[fn["name"]] = pmap
+    root = fn.get("parameters")
+    if not isinstance(root, dict) or not isinstance(root.get("properties"), dict):
+      continue
+    pmap = {}
+    for name, schema in root["properties"].items():
+      types = _qw4_schema_types(schema, root, {}) or frozenset()
+      if types == _QW4_ALL_TYPES:
+        continue
+      non_null = types - {"null"}
+      if non_null == {"number", "integer"}:
+        spec = "number"
+      elif len(non_null) == 1 and "number" not in non_null:
+        spec = next(iter(non_null))
+      elif types == {"null"}:
+        spec = None
+      else:
+        spec = non_null
+      pmap[name] = (spec, "null" in types)
+    out[fn["name"]] = pmap
   return out
 
 
-def _qw4_coerce_param(raw_v: str, schema_spec: str | tuple[str | None, bool] | None = None):
-  """Coerce XML tool parameter text to typed JSON scalars while respecting tool schemas."""
-  if isinstance(schema_spec, tuple):
-    schema_type, nullable = schema_spec
+def _qw4_tool_param_schemas(tools) -> dict[str, tuple[dict, dict]]:
+  out = {}
+  for tool in tools or ():
+    if not isinstance(tool, dict):
+      continue
+    fn = tool.get("function", tool)
+    if not isinstance(fn, dict) or not fn.get("name"):
+      continue
+    root = fn.get("parameters")
+    if not isinstance(root, dict) or not isinstance(root.get("properties"), dict):
+      continue
+    out[fn["name"]] = (root, root["properties"])
+  return out
+
+
+def _qw4_coerce_param(raw_v: str, schema_spec: str | _Qw4ParamSpec | None = None,
+                      raw_schema=None, schema_root=None):
+  """Convert only allowed JSON types, leaving unmatched XML text intact."""
+  if schema_spec is None:
+    allowed = _QW4_ALL_TYPES
+    nullable = True
   else:
-    schema_type, nullable = schema_spec, False
+    spec, nullable = schema_spec if isinstance(schema_spec, tuple) else (schema_spec, False)
+    if isinstance(spec, frozenset):
+      allowed = spec
+    else:
+      allowed = {"number", "integer"} if spec == "number" else {spec}
   s = raw_v.strip()
-  if nullable and s.lower() == "null":
-    return None
-  if schema_type == "string":
-    return raw_v
-  if schema_type == "boolean":
-    sl = s.lower()
-    if sl == "true":
-      return True
-    if sl == "false":
-      return False
-    return raw_v
-  if schema_type == "integer":
-    if _QW4_INT_RE.match(s):
-      try:
-        return int(s)
-      except Exception:
-        return raw_v
-    return raw_v
-  if schema_type == "number":
-    if _QW4_INT_RE.match(s):
-      try:
-        return int(s)
-      except Exception:
-        return raw_v
-    if _QW4_FLOAT_RE.match(s):
-      try:
-        fv = float(s)
-        return fv if math.isfinite(fv) else raw_v
-      except Exception:
-        return raw_v
-    return raw_v
-  if schema_type == "object":
-    try:
-      parsed = json.loads(s)
-      return parsed if isinstance(parsed, dict) else raw_v
-    except Exception:
-      return raw_v
-  if schema_type == "array":
-    try:
-      parsed = json.loads(s)
-      return parsed if isinstance(parsed, list) else raw_v
-    except Exception:
-      return raw_v
-  if nullable and schema_type is None:
-    return raw_v
-  # Untyped fallback (no schema provided or param omitted from schema)
   sl = s.lower()
-  if sl == "true":
-    return True
-  if sl == "false":
-    return False
-  if sl == "null":
-    return None
-  if s and s[0] in "{[":
+  candidate = raw_v
+  matched_candidate = False
+  if nullable and sl == "null":
+    candidate, matched_candidate = None, True
+  elif "boolean" in allowed and sl in ("true", "false"):
+    candidate, matched_candidate = (sl == "true"), True
+  else:
     try:
-      return json.loads(s)
-    except Exception:
-      return raw_v
-  if _QW4_INT_RE.match(s):
+      if "integer" in allowed and _QW4_INT_RE.match(s):
+        candidate, matched_candidate = int(s), True
+      elif "number" in allowed and _QW4_FLOAT_RE.match(s):
+        fv = float(s)
+        if math.isfinite(fv) and ("integer" in allowed or not fv.is_integer()):
+          candidate, matched_candidate = fv, True
+      elif (s.startswith("{") and "object" in allowed) or (s.startswith("[") and "array" in allowed):
+        candidate, matched_candidate = json.loads(s), True
+    except (ValueError, OverflowError, RecursionError):
+      pass
+  if matched_candidate and raw_schema is not None:
     try:
-      return int(s)
-    except Exception:
+      if _qw4_value_matches(candidate, raw_schema, schema_root) is not True:
+        return raw_v
+    except RecursionError:
       return raw_v
-  if _QW4_FLOAT_RE.match(s):
-    try:
-      fv = float(s)
-      return fv if math.isfinite(fv) else raw_v
-    except Exception:
-      return raw_v
-  return raw_v
+  return candidate
 
 
 def _qw4_parse_tool_calls(text: str, tools=None) -> tuple[str, list]:
   calls = []
   schema_map = _qw4_tool_param_types(tools)
+  raw_schemas = _qw4_tool_param_schemas(tools)
   def _sub(m):
     fname = m.group(1).strip()
     ptypes = schema_map.get(fname, {})
+    sroot, sprops = raw_schemas.get(fname, (None, {}))
     args = {}
     for pm in _QW4_PARAM_RE.finditer(m.group(2)):
       k, raw_v = pm.group(1).strip(), pm.group(2)
-      args[k] = _qw4_coerce_param(raw_v, ptypes.get(k))
+      args[k] = _qw4_coerce_param(raw_v, ptypes.get(k), sprops.get(k), sroot)
     calls.append({
       "id": f"call_{uuid.uuid4().hex[:12]}",
       "type": "function",
